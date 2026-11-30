@@ -1,4 +1,5 @@
 mod capture;
+mod capture_draw;
 mod clipboard;
 mod detect;
 mod effects;

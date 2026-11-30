@@ -1,0 +1,1931 @@
+//! 截图原位标注的数据模型、悬浮工具栏布局、命中检测与抗锯齿软件光栅化器。
+//! 本模块保持纯 Rust 无 Win32 句柄依赖，便于完整单元测试。
+
+pub const MIN_EDGE: i32 = 8;
+pub const MAX_PIXELS: i64 = 64_000_000;
+
+/// 6 种高辨识度标注颜色（RGB）。
+pub const PALETTE: [[u8; 3]; 6] = [
+    [240, 68, 56],   // 红
+    [247, 144, 9],   // 橙黄
+    [23, 178, 106],  // 绿
+    [74, 90, 240],   // 蓝（Dogear 强调色）
+    [255, 255, 255], // 白
+    [29, 29, 31],    // 深炭黑
+];
+
+/// 3 档逻辑线宽（像素，运行时按屏幕 DPI 缩放）。
+pub const STROKE_PRESETS: [i32; 3] = [2, 4, 8];
+
+/// 3 档逻辑文字字号（像素，运行时按屏幕 DPI 缩放）。
+pub const FONT_PRESETS: [i32; 3] = [16, 22, 32];
+
+/// 3 档马赛克格子逻辑边长（像素，运行时按屏幕 DPI 缩放）。
+pub const MOSAIC_BLOCK_PRESETS: [i32; 3] = [8, 12, 18];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RectI {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl RectI {
+    pub const fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    pub const fn right(self) -> i32 {
+        self.x + self.w
+    }
+
+    pub const fn bottom(self) -> i32 {
+        self.y + self.h
+    }
+
+    pub const fn contains(self, px: i32, py: i32) -> bool {
+        px >= self.x && px < self.right() && py >= self.y && py < self.bottom()
+    }
+
+    pub fn from_points(a: (i32, i32), b: (i32, i32)) -> Option<Self> {
+        let x0 = a.0.min(b.0);
+        let y0 = a.1.min(b.1);
+        let w = (a.0 - b.0).abs();
+        let h = (a.1 - b.1).abs();
+        if w < 1 || h < 1 {
+            return None;
+        }
+        Some(Self::new(x0, y0, w, h))
+    }
+
+    pub fn clamp_to_bounds(self, bounds_w: i32, bounds_h: i32) -> Option<Self> {
+        let x0 = self.x.max(0);
+        let y0 = self.y.max(0);
+        let x1 = self.right().min(bounds_w);
+        let y1 = self.bottom().min(bounds_h);
+        let w = x1 - x0;
+        let h = y1 - y0;
+        if w < MIN_EDGE || h < MIN_EDGE {
+            return None;
+        }
+        Some(Self::new(x0, y0, w, h))
+    }
+
+    pub fn expand(self, margin: i32, bounds_w: i32, bounds_h: i32) -> Self {
+        let x0 = (self.x - margin).max(0);
+        let y0 = (self.y - margin).max(0);
+        let x1 = (self.right() + margin).min(bounds_w);
+        let y1 = (self.bottom() + margin).min(bounds_h);
+        Self::new(x0, y0, (x1 - x0).max(0), (y1 - y0).max(0))
+    }
+
+    pub fn union(self, other: Self) -> Self {
+        if self.w <= 0 || self.h <= 0 {
+            return other;
+        }
+        if other.w <= 0 || other.h <= 0 {
+            return self;
+        }
+        let x0 = self.x.min(other.x);
+        let y0 = self.y.min(other.y);
+        let x1 = self.right().max(other.right());
+        let y1 = self.bottom().max(other.bottom());
+        Self::new(x0, y0, x1 - x0, y1 - y0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MonitorBox {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub scale: f32,
+}
+
+impl MonitorBox {
+    pub const fn right(self) -> i32 {
+        self.x + self.w
+    }
+
+    pub const fn bottom(self) -> i32 {
+        self.y + self.h
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tool {
+    Select,
+    Rect,
+    Ellipse,
+    Arrow,
+    Brush,
+    Highlighter,
+    Mosaic,
+    Text,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragHandle {
+    Move,
+    NW,
+    N,
+    NE,
+    E,
+    SE,
+    S,
+    SW,
+    W,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolbarAction {
+    Tool(Tool),
+    Undo,
+    Redo,
+    Cancel,
+    Confirm,
+    StrokeSize(usize),
+    Color(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToolbarButton {
+    pub rect: RectI,
+    pub action: ToolbarAction,
+}
+
+#[derive(Clone, Debug)]
+pub struct ToolbarLayout {
+    pub main_bar: RectI,
+    pub sub_bar: Option<RectI>,
+    pub size_badge: RectI,
+    pub buttons: Vec<ToolbarButton>,
+    pub separators: Vec<(i32, i32, i32)>,
+    pub scale: f32,
+}
+
+impl ToolbarLayout {
+    pub fn hit(&self, px: i32, py: i32) -> Option<ToolbarAction> {
+        self.buttons
+            .iter()
+            .find(|btn| btn.rect.contains(px, py))
+            .map(|btn| btn.action)
+    }
+
+    pub fn hit_bar(&self, px: i32, py: i32) -> bool {
+        self.main_bar.contains(px, py)
+            || self.sub_bar.is_some_and(|bar| bar.contains(px, py))
+    }
+
+    pub fn bounds(&self) -> RectI {
+        let mut rect = self.main_bar.union(self.size_badge);
+        if let Some(sub) = self.sub_bar {
+            rect = rect.union(sub);
+        }
+        rect
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Annotation {
+    Brush {
+        points: Vec<(i32, i32)>,
+        color: [u8; 3],
+        width: i32,
+    },
+    Highlighter {
+        points: Vec<(i32, i32)>,
+        color: [u8; 3],
+        width: i32,
+    },
+    Rect {
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        color: [u8; 3],
+        width: i32,
+    },
+    Ellipse {
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        color: [u8; 3],
+        width: i32,
+    },
+    Arrow {
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        color: [u8; 3],
+        width: i32,
+    },
+    Mosaic {
+        points: Vec<(i32, i32)>,
+        radius: i32,
+        block: i32,
+    },
+    Text {
+        x: i32,
+        y: i32,
+        max_w: i32,
+        text: String,
+        color: [u8; 3],
+        font_px: i32,
+    },
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CanvasState {
+    pub items: Vec<Annotation>,
+    pub undone: Vec<Annotation>,
+}
+
+impl CanvasState {
+    pub fn push(&mut self, ann: Annotation) {
+        self.undone.clear();
+        self.items.push(ann);
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(last) = self.items.pop() else {
+            return false;
+        };
+        self.undone.push(last);
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.undone.pop() else {
+            return false;
+        };
+        self.items.push(next);
+        true
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.items.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.undone.is_empty()
+    }
+}
+
+pub fn monitor_for_rect(
+    rect: RectI,
+    monitors: &[MonitorBox],
+    bounds_w: i32,
+    bounds_h: i32,
+) -> MonitorBox {
+    let cx = rect.x + rect.w / 2;
+    let cy = rect.y + rect.h / 2;
+    if let Some(mon) = monitors
+        .iter()
+        .find(|m| cx >= m.x && cx < m.right() && cy >= m.y && cy < m.bottom())
+    {
+        return *mon;
+    }
+    let mut best: Option<(i64, MonitorBox)> = None;
+    for mon in monitors {
+        let ox = (rect.right().min(mon.right()) - rect.x.max(mon.x)).max(0) as i64;
+        let oy = (rect.bottom().min(mon.bottom()) - rect.y.max(mon.y)).max(0) as i64;
+        let area = ox * oy;
+        if area > best.map(|(a, _)| a).unwrap_or(-1) {
+            best = Some((area, *mon));
+        }
+    }
+    best.map(|(_, m)| m).unwrap_or(MonitorBox {
+        x: 0,
+        y: 0,
+        w: bounds_w,
+        h: bounds_h,
+        scale: 1.0,
+    })
+}
+
+pub fn hit_handle(
+    sel: RectI,
+    px: i32,
+    py: i32,
+    scale: f32,
+    allow_move: bool,
+) -> Option<DragHandle> {
+    let r = (7.0 * scale.clamp(1.0, 2.5)).round() as i32;
+    let mx = sel.x + sel.w / 2;
+    let my = sel.y + sel.h / 2;
+    let handles = [
+        (sel.x, sel.y, DragHandle::NW),
+        (sel.right(), sel.y, DragHandle::NE),
+        (sel.x, sel.bottom(), DragHandle::SW),
+        (sel.right(), sel.bottom(), DragHandle::SE),
+        (mx, sel.y, DragHandle::N),
+        (mx, sel.bottom(), DragHandle::S),
+        (sel.x, my, DragHandle::W),
+        (sel.right(), my, DragHandle::E),
+    ];
+    for (hx, hy, kind) in handles {
+        if (px - hx).abs() <= r && (py - hy).abs() <= r {
+            return Some(kind);
+        }
+    }
+    if allow_move && sel.contains(px, py) {
+        return Some(DragHandle::Move);
+    }
+    None
+}
+
+pub fn apply_handle_drag(
+    orig: RectI,
+    handle: DragHandle,
+    dx: i32,
+    dy: i32,
+    bounds_w: i32,
+    bounds_h: i32,
+) -> RectI {
+    if handle == DragHandle::Move {
+        let max_x = (bounds_w - orig.w).max(0);
+        let max_y = (bounds_h - orig.h).max(0);
+        return RectI::new(
+            (orig.x + dx).clamp(0, max_x),
+            (orig.y + dy).clamp(0, max_y),
+            orig.w,
+            orig.h,
+        );
+    }
+
+    let mut x0 = orig.x;
+    let mut y0 = orig.y;
+    let mut x1 = orig.right();
+    let mut y1 = orig.bottom();
+
+    match handle {
+        DragHandle::NW => {
+            x0 += dx;
+            y0 += dy;
+        }
+        DragHandle::N => {
+            y0 += dy;
+        }
+        DragHandle::NE => {
+            x1 += dx;
+            y0 += dy;
+        }
+        DragHandle::E => {
+            x1 += dx;
+        }
+        DragHandle::SE => {
+            x1 += dx;
+            y1 += dy;
+        }
+        DragHandle::S => {
+            y1 += dy;
+        }
+        DragHandle::SW => {
+            x0 += dx;
+            y1 += dy;
+        }
+        DragHandle::W => {
+            x0 += dx;
+        }
+        DragHandle::Move => unreachable!(),
+    }
+
+    let left = x0.min(x1).clamp(0, (bounds_w - MIN_EDGE).max(0));
+    let right = x0.max(x1).clamp(left + MIN_EDGE, bounds_w);
+    let top = y0.min(y1).clamp(0, (bounds_h - MIN_EDGE).max(0));
+    let bottom = y0.max(y1).clamp(top + MIN_EDGE, bounds_h);
+    RectI::new(left, top, right - left, bottom - top)
+}
+
+pub fn compute_toolbar(
+    sel: RectI,
+    active_tool: Tool,
+    monitors: &[MonitorBox],
+    bounds_w: i32,
+    bounds_h: i32,
+) -> ToolbarLayout {
+    let mon = monitor_for_rect(sel, monitors, bounds_w, bounds_h);
+    let scale = mon.scale.clamp(1.0, 2.5);
+    let s = |v: f32| -> i32 { (v * scale).round().max(1.0) as i32 };
+
+    let pad = s(6.0);
+    let gap = s(3.0);
+    let btn = s(30.0);
+    let confirm_w = s(38.0);
+    let sep_w = s(9.0);
+    let bar_h = btn + pad * 2;
+    let bar_gap = s(8.0);
+    let sub_gap = s(6.0);
+    let edge_margin = s(8.0);
+
+    // 主工具栏：7 工具 + 分隔 + 撤销/重做 + 分隔 + 取消/完成
+    let main_w = pad * 2 + btn * 10 + confirm_w + gap * 10 + sep_w * 2;
+
+    // 次级工具栏：粗细(3) [+ 分隔 + 颜色(6)]
+    let has_sub = active_tool != Tool::Select;
+    let has_colors = has_sub && active_tool != Tool::Mosaic;
+    let dot_btn = s(26.0);
+    let sub_h = dot_btn + s(10.0);
+    let sub_w = if has_colors {
+        pad * 2 + dot_btn * 9 + gap * 8 + sep_w
+    } else if has_sub {
+        pad * 2 + dot_btn * 3 + gap * 2
+    } else {
+        0
+    };
+
+    let total_stack_h = if has_sub {
+        bar_h + sub_gap + sub_h
+    } else {
+        bar_h
+    };
+
+    let mon_left = mon.x + edge_margin;
+    let mon_right = (mon.right() - edge_margin).max(mon_left + main_w);
+    let mon_top = mon.y + edge_margin;
+    let mon_bottom = (mon.bottom() - edge_margin).max(mon_top + total_stack_h);
+
+    let below_y = sel.bottom() + bar_gap;
+    let above_main_y = sel.y - bar_gap - bar_h;
+    let above_stack_top = if has_sub {
+        above_main_y - sub_gap - sub_h
+    } else {
+        above_main_y
+    };
+
+    let (main_y, sub_y) = if below_y + total_stack_h <= mon_bottom {
+        (below_y, has_sub.then_some(below_y + bar_h + sub_gap))
+    } else if above_stack_top >= mon_top {
+        (above_main_y, has_sub.then_some(above_stack_top))
+    } else {
+        let inside_main_y = (sel.bottom() - edge_margin - bar_h)
+            .clamp(mon_top, (mon_bottom - bar_h).max(mon_top));
+        let inside_sub = has_sub.then(|| {
+            let above_inside = inside_main_y - sub_gap - sub_h;
+            if above_inside >= mon_top {
+                above_inside
+            } else {
+                (inside_main_y + bar_h + sub_gap).min((mon_bottom - sub_h).max(mon_top))
+            }
+        });
+        (inside_main_y, inside_sub)
+    };
+
+    let main_x = (sel.right() - main_w).clamp(mon_left, (mon_right - main_w).max(mon_left));
+    let main_bar = RectI::new(main_x, main_y, main_w, bar_h);
+
+    let mut buttons = Vec::with_capacity(20);
+    let mut separators = Vec::with_capacity(3);
+
+    let mut cx = main_bar.x + pad;
+    let cy = main_bar.y + pad;
+    let tool_list = [
+        Tool::Rect,
+        Tool::Ellipse,
+        Tool::Arrow,
+        Tool::Brush,
+        Tool::Highlighter,
+        Tool::Mosaic,
+        Tool::Text,
+    ];
+    for (idx, tool) in tool_list.iter().enumerate() {
+        buttons.push(ToolbarButton {
+            rect: RectI::new(cx, cy, btn, btn),
+            action: ToolbarAction::Tool(*tool),
+        });
+        cx += btn;
+        if idx + 1 < tool_list.len() {
+            cx += gap;
+        }
+    }
+
+    // 分隔线 1
+    let sep1_x = cx + sep_w / 2;
+    separators.push((sep1_x, cy + s(5.0), cy + btn - s(5.0)));
+    cx += sep_w;
+
+    buttons.push(ToolbarButton {
+        rect: RectI::new(cx, cy, btn, btn),
+        action: ToolbarAction::Undo,
+    });
+    cx += btn + gap;
+    buttons.push(ToolbarButton {
+        rect: RectI::new(cx, cy, btn, btn),
+        action: ToolbarAction::Redo,
+    });
+    cx += btn;
+
+    // 分隔线 2
+    let sep2_x = cx + sep_w / 2;
+    separators.push((sep2_x, cy + s(5.0), cy + btn - s(5.0)));
+    cx += sep_w;
+
+    buttons.push(ToolbarButton {
+        rect: RectI::new(cx, cy, btn, btn),
+        action: ToolbarAction::Cancel,
+    });
+    cx += btn + gap;
+    buttons.push(ToolbarButton {
+        rect: RectI::new(cx, cy, confirm_w, btn),
+        action: ToolbarAction::Confirm,
+    });
+
+    let sub_bar = sub_y.map(|sy| {
+        let sx = main_bar
+            .x
+            .clamp(mon_left, (mon_right - sub_w).max(mon_left));
+        let bar = RectI::new(sx, sy, sub_w, sub_h);
+        let mut bx = bar.x + pad;
+        let by = bar.y + (sub_h - dot_btn) / 2;
+        for idx in 0..STROKE_PRESETS.len() {
+            buttons.push(ToolbarButton {
+                rect: RectI::new(bx, by, dot_btn, dot_btn),
+                action: ToolbarAction::StrokeSize(idx),
+            });
+            bx += dot_btn;
+            if idx + 1 < STROKE_PRESETS.len() {
+                bx += gap;
+            }
+        }
+        if has_colors {
+            let sep_x = bx + sep_w / 2;
+            separators.push((sep_x, by + s(5.0), by + dot_btn - s(5.0)));
+            bx += sep_w;
+            for idx in 0..PALETTE.len() {
+                buttons.push(ToolbarButton {
+                    rect: RectI::new(bx, by, dot_btn, dot_btn),
+                    action: ToolbarAction::Color(idx),
+                });
+                bx += dot_btn;
+                if idx + 1 < PALETTE.len() {
+                    bx += gap;
+                }
+            }
+        }
+        bar
+    });
+
+    // 选区尺寸标签
+    let badge_w = s(86.0);
+    let badge_h = s(24.0);
+    let badge_above_y = sel.y - s(6.0) - badge_h;
+    let badge_y = if badge_above_y >= mon_top
+        && !main_bar.contains(sel.x + badge_w / 2, badge_above_y + badge_h / 2)
+    {
+        badge_above_y
+    } else {
+        (sel.y + s(6.0)).min((mon_bottom - badge_h).max(mon_top))
+    };
+    let badge_x = sel
+        .x
+        .clamp(mon_left, (mon_right - badge_w).max(mon_left));
+    let size_badge = RectI::new(badge_x, badge_y, badge_w, badge_h);
+
+    ToolbarLayout {
+        main_bar,
+        sub_bar,
+        size_badge,
+        buttons,
+        separators,
+        scale,
+    }
+}
+
+pub fn button_tooltip(action: ToolbarAction, is_en: bool) -> &'static str {
+    if is_en {
+        match action {
+            ToolbarAction::Tool(Tool::Select) => "Move / Resize",
+            ToolbarAction::Tool(Tool::Rect) => "Rectangle",
+            ToolbarAction::Tool(Tool::Ellipse) => "Ellipse",
+            ToolbarAction::Tool(Tool::Arrow) => "Arrow",
+            ToolbarAction::Tool(Tool::Brush) => "Brush",
+            ToolbarAction::Tool(Tool::Highlighter) => "Highlighter",
+            ToolbarAction::Tool(Tool::Mosaic) => "Mosaic",
+            ToolbarAction::Tool(Tool::Text) => "Text",
+            ToolbarAction::Undo => "Undo (Ctrl+Z)",
+            ToolbarAction::Redo => "Redo (Ctrl+Y)",
+            ToolbarAction::Cancel => "Cancel (Esc)",
+            ToolbarAction::Confirm => "Done (Enter)",
+            ToolbarAction::StrokeSize(0) => "Small",
+            ToolbarAction::StrokeSize(1) => "Medium",
+            ToolbarAction::StrokeSize(_) => "Large",
+            ToolbarAction::Color(0) => "Red",
+            ToolbarAction::Color(1) => "Amber",
+            ToolbarAction::Color(2) => "Green",
+            ToolbarAction::Color(3) => "Blue",
+            ToolbarAction::Color(4) => "White",
+            ToolbarAction::Color(_) => "Black",
+        }
+    } else {
+        match action {
+            ToolbarAction::Tool(Tool::Select) => "调整选区",
+            ToolbarAction::Tool(Tool::Rect) => "矩形",
+            ToolbarAction::Tool(Tool::Ellipse) => "椭圆",
+            ToolbarAction::Tool(Tool::Arrow) => "箭头",
+            ToolbarAction::Tool(Tool::Brush) => "画笔",
+            ToolbarAction::Tool(Tool::Highlighter) => "荧光笔",
+            ToolbarAction::Tool(Tool::Mosaic) => "马赛克",
+            ToolbarAction::Tool(Tool::Text) => "文字",
+            ToolbarAction::Undo => "撤销 (Ctrl+Z)",
+            ToolbarAction::Redo => "重做 (Ctrl+Y)",
+            ToolbarAction::Cancel => "取消 (Esc)",
+            ToolbarAction::Confirm => "完成截图 (Enter)",
+            ToolbarAction::StrokeSize(0) => "细",
+            ToolbarAction::StrokeSize(1) => "中",
+            ToolbarAction::StrokeSize(_) => "粗",
+            ToolbarAction::Color(0) => "红色",
+            ToolbarAction::Color(1) => "橙黄色",
+            ToolbarAction::Color(2) => "绿色",
+            ToolbarAction::Color(3) => "蓝色",
+            ToolbarAction::Color(4) => "白色",
+            ToolbarAction::Color(_) => "深黑色",
+        }
+    }
+}
+
+#[inline]
+pub fn rgb_to_bgra(rgb: [u8; 3]) -> u32 {
+    u32::from_le_bytes([rgb[2], rgb[1], rgb[0], 255])
+}
+
+/// 生成整屏压暗底图，选区外直接拷贝，单帧无需重新乘算 800 万像素。
+pub fn dim_buffer(base: &[u32]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(base.len());
+    for &px in base {
+        let b = ((px & 0xFF) * 115) >> 8;
+        let g = (((px >> 8) & 0xFF) * 115) >> 8;
+        let r = (((px >> 16) & 0xFF) * 115) >> 8;
+        out.push(b | (g << 8) | (r << 16) | 0xFF00_0000);
+    }
+    out
+}
+
+#[inline]
+pub fn blend_pixel(dst: &mut u32, rgb: [u8; 3], alpha: f32) {
+    if alpha <= 0.001 {
+        return;
+    }
+    if alpha >= 0.999 {
+        *dst = rgb_to_bgra(rgb);
+        return;
+    }
+    let a = alpha.clamp(0.0, 1.0);
+    let inv = 1.0 - a;
+    let db = (*dst & 0xFF) as f32;
+    let dg = ((*dst >> 8) & 0xFF) as f32;
+    let dr = ((*dst >> 16) & 0xFF) as f32;
+    let ob = (rgb[2] as f32 * a + db * inv).round().clamp(0.0, 255.0) as u32;
+    let og = (rgb[1] as f32 * a + dg * inv).round().clamp(0.0, 255.0) as u32;
+    let or = (rgb[0] as f32 * a + dr * inv).round().clamp(0.0, 255.0) as u32;
+    *dst = ob | (og << 8) | (or << 16) | 0xFF00_0000;
+}
+
+/// 荧光笔采用正片叠底混合，让白底黑字高亮后依然清晰可读，不发灰泛白。
+#[inline]
+fn blend_highlighter_pixel(dst: &mut u32, rgb: [u8; 3], coverage: f32) {
+    if coverage <= 0.001 {
+        return;
+    }
+    let a = (coverage * 0.42).clamp(0.0, 1.0);
+    let db = (*dst & 0xFF) as f32;
+    let dg = ((*dst >> 8) & 0xFF) as f32;
+    let dr = ((*dst >> 16) & 0xFF) as f32;
+    let mb = (db * rgb[2] as f32) / 255.0;
+    let mg = (dg * rgb[1] as f32) / 255.0;
+    let mr = (dr * rgb[0] as f32) / 255.0;
+    // 在暗底上也可见：70% 正片叠底 + 30% 柔和叠加
+    let tb = mb * 0.72 + rgb[2] as f32 * 0.28;
+    let tg = mg * 0.72 + rgb[1] as f32 * 0.28;
+    let tr = mr * 0.72 + rgb[0] as f32 * 0.28;
+    let inv = 1.0 - a;
+    let ob = (tb * a + db * inv).round().clamp(0.0, 255.0) as u32;
+    let og = (tg * a + dg * inv).round().clamp(0.0, 255.0) as u32;
+    let or = (tr * a + dr * inv).round().clamp(0.0, 255.0) as u32;
+    *dst = ob | (og << 8) | (or << 16) | 0xFF00_0000;
+}
+
+#[inline]
+fn dist_point_to_segment(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let len_sq = dx * dx + dy * dy;
+    if len_sq <= 1e-6 {
+        return ((px - x0).powi(2) + (py - y0).powi(2)).sqrt();
+    }
+    let t = (((px - x0) * dx + (py - y0) * dy) / len_sq).clamp(0.0, 1.0);
+    let proj_x = x0 + t * dx;
+    let proj_y = y0 + t * dy;
+    ((px - proj_x).powi(2) + (py - proj_y).powi(2)).sqrt()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_aa_segment(
+    buf: &mut [u32],
+    stride: i32,
+    height: i32,
+    clip: RectI,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    radius: f32,
+    rgb: [u8; 3],
+    alpha: f32,
+) {
+    let pad = radius.ceil() as i32 + 2;
+    let min_x = (x0.min(x1).floor() as i32 - pad).max(clip.x).max(0);
+    let max_x = (x0.max(x1).ceil() as i32 + pad)
+        .min(clip.right() - 1)
+        .min(stride - 1);
+    let min_y = (y0.min(y1).floor() as i32 - pad).max(clip.y).max(0);
+    let max_y = (y0.max(y1).ceil() as i32 + pad)
+        .min(clip.bottom() - 1)
+        .min(height - 1);
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+    for y in min_y..=max_y {
+        let row = (y * stride) as usize;
+        let fy = y as f32 + 0.5;
+        for x in min_x..=max_x {
+            let fx = x as f32 + 0.5;
+            let d = dist_point_to_segment(fx, fy, x0, y0, x1, y1);
+            let cov = (radius + 0.5 - d).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                blend_pixel(&mut buf[row + x as usize], rgb, cov * alpha);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_aa_disc(
+    buf: &mut [u32],
+    stride: i32,
+    height: i32,
+    clip: RectI,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    rgb: [u8; 3],
+    alpha: f32,
+) {
+    draw_aa_segment(buf, stride, height, clip, cx, cy, cx, cy, radius, rgb, alpha);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_rounded_rect_fill(
+    buf: &mut [u32],
+    stride: i32,
+    height: i32,
+    clip: RectI,
+    rect: RectI,
+    radius: f32,
+    rgb: [u8; 3],
+    alpha: f32,
+) {
+    let min_x = rect.x.max(clip.x).max(0);
+    let max_x = (rect.right() - 1).min(clip.right() - 1).min(stride - 1);
+    let min_y = rect.y.max(clip.y).max(0);
+    let max_y = (rect.bottom() - 1).min(clip.bottom() - 1).min(height - 1);
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+    let hw = rect.w as f32 * 0.5;
+    let hh = rect.h as f32 * 0.5;
+    let cx = rect.x as f32 + hw;
+    let cy = rect.y as f32 + hh;
+    let r = radius.min(hw).min(hh).max(0.0);
+    let bx = hw - r;
+    let by = hh - r;
+
+    for y in min_y..=max_y {
+        let row = (y * stride) as usize;
+        let dy = ((y as f32 + 0.5) - cy).abs() - by;
+        for x in min_x..=max_x {
+            let dx = ((x as f32 + 0.5) - cx).abs() - bx;
+            let outside = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt();
+            let inside = dx.max(dy).min(0.0);
+            let sd = outside + inside - r;
+            let cov = (0.5 - sd).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                blend_pixel(&mut buf[row + x as usize], rgb, cov * alpha);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_rounded_rect_stroke(
+    buf: &mut [u32],
+    stride: i32,
+    height: i32,
+    clip: RectI,
+    rect: RectI,
+    radius: f32,
+    thickness: f32,
+    rgb: [u8; 3],
+    alpha: f32,
+) {
+    let pad = thickness.ceil() as i32 + 1;
+    let min_x = (rect.x - pad).max(clip.x).max(0);
+    let max_x = (rect.right() + pad).min(clip.right() - 1).min(stride - 1);
+    let min_y = (rect.y - pad).max(clip.y).max(0);
+    let max_y = (rect.bottom() + pad).min(clip.bottom() - 1).min(height - 1);
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+    let hw = rect.w as f32 * 0.5;
+    let hh = rect.h as f32 * 0.5;
+    let cx = rect.x as f32 + hw;
+    let cy = rect.y as f32 + hh;
+    let r = radius.min(hw).min(hh).max(0.0);
+    let bx = hw - r;
+    let by = hh - r;
+    let half_t = thickness * 0.5;
+
+    for y in min_y..=max_y {
+        let row = (y * stride) as usize;
+        let dy = ((y as f32 + 0.5) - cy).abs() - by;
+        for x in min_x..=max_x {
+            let dx = ((x as f32 + 0.5) - cx).abs() - bx;
+            let outside = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt();
+            let inside = dx.max(dy).min(0.0);
+            let sd = (outside + inside - r).abs() - half_t;
+            let cov = (0.5 - sd).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                blend_pixel(&mut buf[row + x as usize], rgb, cov * alpha);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_rect_outline(
+    buf: &mut [u32],
+    stride: i32,
+    height: i32,
+    clip: RectI,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    width: i32,
+    rgb: [u8; 3],
+) {
+    let lx = x0.min(x1);
+    let rx = x0.max(x1);
+    let ty = y0.min(y1);
+    let by = y0.max(y1);
+    let w = (rx - lx).max(1);
+    let h = (by - ty).max(1);
+    let stroke = width.max(1) as f32;
+    draw_rounded_rect_stroke(
+        buf,
+        stride,
+        height,
+        clip,
+        RectI::new(lx, ty, w, h),
+        (stroke * 0.5).min(4.0),
+        stroke,
+        rgb,
+        1.0,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_ellipse_outline(
+    buf: &mut [u32],
+    stride: i32,
+    height: i32,
+    clip: RectI,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    width: i32,
+    rgb: [u8; 3],
+) {
+    let lx = x0.min(x1) as f32;
+    let rx_end = x0.max(x1) as f32;
+    let ty = y0.min(y1) as f32;
+    let by = y0.max(y1) as f32;
+    let rx = ((rx_end - lx) * 0.5).max(1.0);
+    let ry = ((by - ty) * 0.5).max(1.0);
+    let cx = (lx + rx_end) * 0.5;
+    let cy = (ty + by) * 0.5;
+    let half_w = width.max(1) as f32 * 0.5;
+    let pad = half_w.ceil() as i32 + 2;
+
+    let min_x = (lx.floor() as i32 - pad).max(clip.x).max(0);
+    let max_x = (rx_end.ceil() as i32 + pad)
+        .min(clip.right() - 1)
+        .min(stride - 1);
+    let min_y = (ty.floor() as i32 - pad).max(clip.y).max(0);
+    let max_y = (by.ceil() as i32 + pad)
+        .min(clip.bottom() - 1)
+        .min(height - 1);
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+
+    let inv_rx2 = 1.0 / (rx * rx);
+    let inv_ry2 = 1.0 / (ry * ry);
+
+    for y in min_y..=max_y {
+        let row = (y * stride) as usize;
+        let dy = (y as f32 + 0.5) - cy;
+        let dy_term = dy * dy * inv_ry2;
+        let gy = 2.0 * dy * inv_ry2;
+        for x in min_x..=max_x {
+            let dx = (x as f32 + 0.5) - cx;
+            let f = dx * dx * inv_rx2 + dy_term;
+            let gx = 2.0 * dx * inv_rx2;
+            let grad = (gx * gx + gy * gy).sqrt().max(1e-5);
+            let approx_dist = (f - 1.0).abs() / grad;
+            let cov = (half_w + 0.5 - approx_dist).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                blend_pixel(&mut buf[row + x as usize], rgb, cov);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_filled_triangle(
+    buf: &mut [u32],
+    stride: i32,
+    height: i32,
+    clip: RectI,
+    p0: (f32, f32),
+    p1: (f32, f32),
+    p2: (f32, f32),
+    rgb: [u8; 3],
+    alpha: f32,
+) {
+    let min_x = (p0.0.min(p1.0).min(p2.0).floor() as i32 - 1)
+        .max(clip.x)
+        .max(0);
+    let max_x = (p0.0.max(p1.0).max(p2.0).ceil() as i32 + 1)
+        .min(clip.right() - 1)
+        .min(stride - 1);
+    let min_y = (p0.1.min(p1.1).min(p2.1).floor() as i32 - 1)
+        .max(clip.y)
+        .max(0);
+    let max_y = (p0.1.max(p1.1).max(p2.1).ceil() as i32 + 1)
+        .min(clip.bottom() - 1)
+        .min(height - 1);
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+
+    let edge = |ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32| -> f32 {
+        (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+    };
+    let area = edge(p0.0, p0.1, p1.0, p1.1, p2.0, p2.1);
+    if area.abs() < 1e-4 {
+        return;
+    }
+    let sign = if area > 0.0 { 1.0 } else { -1.0 };
+    let l01 = ((p1.0 - p0.0).powi(2) + (p1.1 - p0.1).powi(2)).sqrt().max(1e-4);
+    let l12 = ((p2.0 - p1.0).powi(2) + (p2.1 - p1.1).powi(2)).sqrt().max(1e-4);
+    let l20 = ((p0.0 - p2.0).powi(2) + (p0.1 - p2.1).powi(2)).sqrt().max(1e-4);
+
+    for y in min_y..=max_y {
+        let row = (y * stride) as usize;
+        let py = y as f32 + 0.5;
+        for x in min_x..=max_x {
+            let px = x as f32 + 0.5;
+            let d0 = sign * edge(p0.0, p0.1, p1.0, p1.1, px, py) / l01;
+            let d1 = sign * edge(p1.0, p1.1, p2.0, p2.1, px, py) / l12;
+            let d2 = sign * edge(p2.0, p2.1, p0.0, p0.1, px, py) / l20;
+            let min_d = d0.min(d1).min(d2);
+            let cov = (min_d + 0.5).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                blend_pixel(&mut buf[row + x as usize], rgb, cov * alpha);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_arrow(
+    buf: &mut [u32],
+    stride: i32,
+    height: i32,
+    clip: RectI,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    width: i32,
+    rgb: [u8; 3],
+) {
+    let fx0 = x0 as f32 + 0.5;
+    let fy0 = y0 as f32 + 0.5;
+    let fx1 = x1 as f32 + 0.5;
+    let fy1 = y1 as f32 + 0.5;
+    let dx = fx1 - fx0;
+    let dy = fy1 - fy0;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 2.0 {
+        return;
+    }
+    let ux = dx / len;
+    let uy = dy / len;
+    let px = -uy;
+    let py = ux;
+
+    let stroke = width.max(2) as f32;
+    let head_len = (stroke * 3.6).clamp(11.0, 34.0).min(len * 0.65);
+    let head_half_w = head_len * 0.44;
+    let shaft_end_x = fx1 - ux * (head_len * 0.72);
+    let shaft_end_y = fy1 - uy * (head_len * 0.72);
+
+    draw_aa_segment(
+        buf,
+        stride,
+        height,
+        clip,
+        fx0,
+        fy0,
+        shaft_end_x,
+        shaft_end_y,
+        stroke * 0.5,
+        rgb,
+        1.0,
+    );
+
+    let base_x = fx1 - ux * head_len;
+    let base_y = fy1 - uy * head_len;
+    let left = (base_x + px * head_half_w, base_y + py * head_half_w);
+    let right = (base_x - px * head_half_w, base_y - py * head_half_w);
+    draw_filled_triangle(buf, stride, height, clip, (fx1, fy1), left, right, rgb, 1.0);
+}
+
+fn draw_brush_stroke(
+    buf: &mut [u32],
+    stride: i32,
+    height: i32,
+    clip: RectI,
+    points: &[(i32, i32)],
+    width: i32,
+    rgb: [u8; 3],
+) {
+    if points.is_empty() {
+        return;
+    }
+    let radius = (width.max(1) as f32) * 0.5;
+    if points.len() == 1 {
+        draw_aa_disc(
+            buf,
+            stride,
+            height,
+            clip,
+            points[0].0 as f32 + 0.5,
+            points[0].1 as f32 + 0.5,
+            radius,
+            rgb,
+            1.0,
+        );
+        return;
+    }
+    for pair in points.windows(2) {
+        draw_aa_segment(
+            buf,
+            stride,
+            height,
+            clip,
+            pair[0].0 as f32 + 0.5,
+            pair[0].1 as f32 + 0.5,
+            pair[1].0 as f32 + 0.5,
+            pair[1].1 as f32 + 0.5,
+            radius,
+            rgb,
+            1.0,
+        );
+    }
+}
+
+/// 荧光笔整笔合并覆盖率后再混合，避免折线接头处重复叠色发暗。
+fn draw_highlighter_stroke(
+    buf: &mut [u32],
+    stride: i32,
+    height: i32,
+    clip: RectI,
+    points: &[(i32, i32)],
+    width: i32,
+    rgb: [u8; 3],
+) {
+    if points.is_empty() {
+        return;
+    }
+    let radius = (width.max(2) as f32) * 2.0;
+    let pad = radius.ceil() as i32 + 2;
+    let mut min_x = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut min_y = i32::MAX;
+    let mut max_y = i32::MIN;
+    for &(x, y) in points {
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    let x0 = (min_x - pad).max(clip.x).max(0);
+    let x1 = (max_x + pad).min(clip.right() - 1).min(stride - 1);
+    let y0 = (min_y - pad).max(clip.y).max(0);
+    let y1 = (max_y + pad).min(clip.bottom() - 1).min(height - 1);
+    if x0 > x1 || y0 > y1 {
+        return;
+    }
+    let mw = (x1 - x0 + 1) as usize;
+    let mh = (y1 - y0 + 1) as usize;
+    let mut mask = vec![0f32; mw * mh];
+
+    let stamp_seg = |mask: &mut [f32], ax: f32, ay: f32, bx: f32, by: f32| {
+        let sx0 = (ax.min(bx).floor() as i32 - pad).max(x0);
+        let sx1 = (ax.max(bx).ceil() as i32 + pad).min(x1);
+        let sy0 = (ay.min(by).floor() as i32 - pad).max(y0);
+        let sy1 = (ay.max(by).ceil() as i32 + pad).min(y1);
+        for y in sy0..=sy1 {
+            let my = (y - y0) as usize * mw;
+            let fy = y as f32 + 0.5;
+            for x in sx0..=sx1 {
+                let fx = x as f32 + 0.5;
+                let d = dist_point_to_segment(fx, fy, ax, ay, bx, by);
+                let cov = (radius + 0.5 - d).clamp(0.0, 1.0);
+                let idx = my + (x - x0) as usize;
+                if cov > mask[idx] {
+                    mask[idx] = cov;
+                }
+            }
+        }
+    };
+
+    if points.len() == 1 {
+        let px = points[0].0 as f32 + 0.5;
+        let py = points[0].1 as f32 + 0.5;
+        stamp_seg(&mut mask, px, py, px, py);
+    } else {
+        for pair in points.windows(2) {
+            stamp_seg(
+                &mut mask,
+                pair[0].0 as f32 + 0.5,
+                pair[0].1 as f32 + 0.5,
+                pair[1].0 as f32 + 0.5,
+                pair[1].1 as f32 + 0.5,
+            );
+        }
+    }
+
+    for y in y0..=y1 {
+        let row = (y * stride) as usize;
+        let my = (y - y0) as usize * mw;
+        for x in x0..=x1 {
+            let cov = mask[my + (x - x0) as usize];
+            if cov > 0.001 {
+                blend_highlighter_pixel(&mut buf[row + x as usize], rgb, cov);
+            }
+        }
+    }
+}
+
+/// 按笔刷覆盖的对齐网格块求平均色，实现马赛克打码。
+fn apply_mosaic_stroke(
+    buf: &mut [u32],
+    stride: i32,
+    height: i32,
+    clip: RectI,
+    points: &[(i32, i32)],
+    radius: i32,
+    block: i32,
+) {
+    if points.is_empty() {
+        return;
+    }
+    let b = block.max(4);
+    let r = radius.max(b) as f32;
+    let pad = r.ceil() as i32 + b;
+
+    let mut min_x = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut min_y = i32::MAX;
+    let mut max_y = i32::MIN;
+    for &(x, y) in points {
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    let bx0 = ((min_x - pad).max(clip.x).max(0) / b) * b;
+    let bx1 = (max_x + pad).min(clip.right() - 1).min(stride - 1);
+    let by0 = ((min_y - pad).max(clip.y).max(0) / b) * b;
+    let by1 = (max_y + pad).min(clip.bottom() - 1).min(height - 1);
+    if bx0 > bx1 || by0 > by1 {
+        return;
+    }
+
+    let mut by = by0;
+    while by <= by1 {
+        let cy = by as f32 + b as f32 * 0.5;
+        let mut bx = bx0;
+        while bx <= bx1 {
+            let cx = bx as f32 + b as f32 * 0.5;
+            let hit = if points.len() == 1 {
+                let dx = cx - (points[0].0 as f32 + 0.5);
+                let dy = cy - (points[0].1 as f32 + 0.5);
+                dx * dx + dy * dy <= r * r
+            } else {
+                points.windows(2).any(|pair| {
+                    dist_point_to_segment(
+                        cx,
+                        cy,
+                        pair[0].0 as f32 + 0.5,
+                        pair[0].1 as f32 + 0.5,
+                        pair[1].0 as f32 + 0.5,
+                        pair[1].1 as f32 + 0.5,
+                    ) <= r
+                })
+            };
+            if hit {
+                let x_start = bx.max(clip.x).max(0);
+                let x_end = (bx + b).min(clip.right()).min(stride);
+                let y_start = by.max(clip.y).max(0);
+                let y_end = (by + b).min(clip.bottom()).min(height);
+                if x_start < x_end && y_start < y_end {
+                    let mut sum_b = 0u64;
+                    let mut sum_g = 0u64;
+                    let mut sum_r = 0u64;
+                    let mut count = 0u64;
+                    for y in y_start..y_end {
+                        let row = (y * stride) as usize;
+                        for x in x_start..x_end {
+                            let px = buf[row + x as usize];
+                            sum_b += u64::from(px & 0xFF);
+                            sum_g += u64::from((px >> 8) & 0xFF);
+                            sum_r += u64::from((px >> 16) & 0xFF);
+                            count += 1;
+                        }
+                    }
+                    if let (Some(avg_b), Some(avg_g), Some(avg_r)) = (
+                        sum_b.checked_div(count),
+                        sum_g.checked_div(count),
+                        sum_r.checked_div(count),
+                    ) {
+                        let avg = (avg_b as u32)
+                            | ((avg_g as u32) << 8)
+                            | ((avg_r as u32) << 16)
+                            | 0xFF00_0000;
+                        for y in y_start..y_end {
+                            let row = (y * stride) as usize;
+                            buf[row + x_start as usize..row + x_end as usize].fill(avg);
+                        }
+                    }
+                }
+            }
+            bx += b;
+        }
+        by += b;
+    }
+}
+
+/// 渲染除文字之外的全部标注（文字由 capture.rs 借助 Windows GDI ClearType 绘制）。
+pub fn render_non_text_annotation(
+    buf: &mut [u32],
+    stride: i32,
+    height: i32,
+    clip: RectI,
+    ann: &Annotation,
+) {
+    match ann {
+        Annotation::Brush {
+            points,
+            color,
+            width,
+        } => draw_brush_stroke(buf, stride, height, clip, points, *width, *color),
+        Annotation::Highlighter {
+            points,
+            color,
+            width,
+        } => draw_highlighter_stroke(buf, stride, height, clip, points, *width, *color),
+        Annotation::Rect {
+            x0,
+            y0,
+            x1,
+            y1,
+            color,
+            width,
+        } => draw_rect_outline(buf, stride, height, clip, *x0, *y0, *x1, *y1, *width, *color),
+        Annotation::Ellipse {
+            x0,
+            y0,
+            x1,
+            y1,
+            color,
+            width,
+        } => draw_ellipse_outline(buf, stride, height, clip, *x0, *y0, *x1, *y1, *width, *color),
+        Annotation::Arrow {
+            x0,
+            y0,
+            x1,
+            y1,
+            color,
+            width,
+        } => draw_arrow(buf, stride, height, clip, *x0, *y0, *x1, *y1, *width, *color),
+        Annotation::Mosaic {
+            points,
+            radius,
+            block,
+        } => apply_mosaic_stroke(buf, stride, height, clip, points, *radius, *block),
+        Annotation::Text { .. } => {}
+    }
+}
+
+/// 绘制选区蓝色边框与 8 个可拖动控制点。
+pub fn draw_selection_chrome(
+    buf: &mut [u32],
+    stride: i32,
+    height: i32,
+    sel: RectI,
+    scale: f32,
+    show_handles: bool,
+) {
+    let full = RectI::new(0, 0, stride, height);
+    let accent = [74, 90, 240];
+    let border = (2.0 * scale.clamp(1.0, 2.5)).round().max(2.0) as i32;
+
+    fill_solid(buf, stride, height, RectI::new(sel.x - border, sel.y - border, sel.w + border * 2, border), accent);
+    fill_solid(buf, stride, height, RectI::new(sel.x - border, sel.bottom(), sel.w + border * 2, border), accent);
+    fill_solid(buf, stride, height, RectI::new(sel.x - border, sel.y, border, sel.h), accent);
+    fill_solid(buf, stride, height, RectI::new(sel.right(), sel.y, border, sel.h), accent);
+
+    if !show_handles {
+        return;
+    }
+    let hr = (3.8 * scale.clamp(1.0, 2.5)).max(3.5);
+    let mx = sel.x + sel.w / 2;
+    let my = sel.y + sel.h / 2;
+    let pts = [
+        (sel.x, sel.y),
+        (sel.right(), sel.y),
+        (sel.x, sel.bottom()),
+        (sel.right(), sel.bottom()),
+        (mx, sel.y),
+        (mx, sel.bottom()),
+        (sel.x, my),
+        (sel.right(), my),
+    ];
+    for (hx, hy) in pts {
+        draw_aa_disc(buf, stride, height, full, hx as f32, hy as f32, hr + 1.2, accent, 1.0);
+        draw_aa_disc(buf, stride, height, full, hx as f32, hy as f32, hr - 0.3, [255, 255, 255], 1.0);
+    }
+}
+
+fn fill_solid(buf: &mut [u32], stride: i32, height: i32, rect: RectI, rgb: [u8; 3]) {
+    let x0 = rect.x.max(0);
+    let y0 = rect.y.max(0);
+    let x1 = rect.right().min(stride);
+    let y1 = rect.bottom().min(height);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let color = rgb_to_bgra(rgb);
+    for y in y0..y1 {
+        let row = (y * stride) as usize;
+        buf[row + x0 as usize..row + x1 as usize].fill(color);
+    }
+}
+
+/// 绘制悬浮工具栏、次级参数条与选区尺寸徽章底板（文字部分由 GDI 绘制）。
+#[allow(clippy::too_many_arguments)]
+pub fn draw_toolbar(
+    buf: &mut [u32],
+    stride: i32,
+    height: i32,
+    layout: &ToolbarLayout,
+    active_tool: Tool,
+    color_idx: usize,
+    size_idx: usize,
+    can_undo: bool,
+    can_redo: bool,
+    hovered: Option<ToolbarAction>,
+) {
+    let full = RectI::new(0, 0, stride, height);
+    let s = layout.scale;
+    let radius = 9.0 * s;
+    let bar_bg = [30, 32, 40];
+    let bar_border = [68, 72, 88];
+    let hover_bg = [52, 56, 72];
+    let accent = [74, 90, 240];
+    let confirm_bg = [23, 178, 106];
+    let confirm_hover = [34, 197, 122];
+    let danger_hover = [229, 72, 77];
+    let icon_fg = [238, 240, 246];
+    let icon_dim = [112, 118, 134];
+
+    // 尺寸徽章底板
+    draw_rounded_rect_fill(buf, stride, height, full, layout.size_badge, 6.0 * s, [20, 22, 28], 0.88);
+    draw_rounded_rect_stroke(buf, stride, height, full, layout.size_badge, 6.0 * s, 1.0, bar_border, 0.85);
+
+    // 主工具栏 & 次级工具栏底板（含柔和阴影）
+    for bar in std::iter::once(layout.main_bar).chain(layout.sub_bar) {
+        let shadow = RectI::new(bar.x, bar.y + (2.0 * s).round() as i32, bar.w, bar.h);
+        draw_rounded_rect_fill(buf, stride, height, full, shadow, radius, [0, 0, 0], 0.34);
+        draw_rounded_rect_fill(buf, stride, height, full, bar, radius, bar_bg, 0.95);
+        draw_rounded_rect_stroke(buf, stride, height, full, bar, radius, 1.0, bar_border, 0.9);
+    }
+
+    // 分隔线
+    for &(sx, y0, y1) in &layout.separators {
+        fill_solid(
+            buf,
+            stride,
+            height,
+            RectI::new(sx, y0, (1.0 * s).round().max(1.0) as i32, (y1 - y0).max(1)),
+            [68, 72, 88],
+        );
+    }
+
+    // 各个按钮与图标
+    let btn_r = 6.0 * s;
+    for button in &layout.buttons {
+        let is_hover = hovered == Some(button.action);
+        match button.action {
+            ToolbarAction::Tool(tool) => {
+                let active = active_tool == tool;
+                if active {
+                    draw_rounded_rect_fill(buf, stride, height, full, button.rect, btn_r, accent, 1.0);
+                } else if is_hover {
+                    draw_rounded_rect_fill(buf, stride, height, full, button.rect, btn_r, hover_bg, 1.0);
+                }
+                let fg = if active { [255, 255, 255] } else { icon_fg };
+                draw_tool_icon(buf, stride, height, full, button.rect, tool, fg, s);
+            }
+            ToolbarAction::Undo => {
+                if can_undo && is_hover {
+                    draw_rounded_rect_fill(buf, stride, height, full, button.rect, btn_r, hover_bg, 1.0);
+                }
+                draw_undo_redo_icon(
+                    buf,
+                    stride,
+                    height,
+                    full,
+                    button.rect,
+                    false,
+                    if can_undo { icon_fg } else { icon_dim },
+                    s,
+                );
+            }
+            ToolbarAction::Redo => {
+                if can_redo && is_hover {
+                    draw_rounded_rect_fill(buf, stride, height, full, button.rect, btn_r, hover_bg, 1.0);
+                }
+                draw_undo_redo_icon(
+                    buf,
+                    stride,
+                    height,
+                    full,
+                    button.rect,
+                    true,
+                    if can_redo { icon_fg } else { icon_dim },
+                    s,
+                );
+            }
+            ToolbarAction::Cancel => {
+                if is_hover {
+                    draw_rounded_rect_fill(buf, stride, height, full, button.rect, btn_r, danger_hover, 0.92);
+                }
+                let fg = if is_hover { [255, 255, 255] } else { icon_fg };
+                draw_cancel_icon(buf, stride, height, full, button.rect, fg, s);
+            }
+            ToolbarAction::Confirm => {
+                let bg = if is_hover { confirm_hover } else { confirm_bg };
+                draw_rounded_rect_fill(buf, stride, height, full, button.rect, btn_r, bg, 1.0);
+                draw_confirm_icon(buf, stride, height, full, button.rect, [255, 255, 255], s);
+            }
+            ToolbarAction::StrokeSize(idx) => {
+                let active = size_idx == idx;
+                if active {
+                    draw_rounded_rect_fill(buf, stride, height, full, button.rect, btn_r, hover_bg, 1.0);
+                } else if is_hover {
+                    draw_rounded_rect_fill(buf, stride, height, full, button.rect, btn_r, hover_bg, 0.55);
+                }
+                let cx = button.rect.x as f32 + button.rect.w as f32 * 0.5;
+                let cy = button.rect.y as f32 + button.rect.h as f32 * 0.5;
+                let dot_r = match idx {
+                    0 => 2.6 * s,
+                    1 => 4.2 * s,
+                    _ => 6.0 * s,
+                };
+                let fg = if active { accent } else { icon_fg };
+                draw_aa_disc(buf, stride, height, full, cx, cy, dot_r, fg, 1.0);
+            }
+            ToolbarAction::Color(idx) => {
+                let rgb = PALETTE[idx.min(PALETTE.len() - 1)];
+                let active = color_idx == idx;
+                let cx = button.rect.x as f32 + button.rect.w as f32 * 0.5;
+                let cy = button.rect.y as f32 + button.rect.h as f32 * 0.5;
+                let r = 6.5 * s;
+                if active {
+                    draw_aa_disc(buf, stride, height, full, cx, cy, r + 2.6 * s, [255, 255, 255], 0.95);
+                    draw_aa_disc(buf, stride, height, full, cx, cy, r + 1.1 * s, bar_bg, 1.0);
+                } else if is_hover {
+                    draw_aa_disc(buf, stride, height, full, cx, cy, r + 2.0 * s, [255, 255, 255], 0.45);
+                }
+                if idx == 5 {
+                    draw_aa_disc(buf, stride, height, full, cx, cy, r + 0.6 * s, [130, 136, 154], 0.9);
+                }
+                draw_aa_disc(buf, stride, height, full, cx, cy, r, rgb, 1.0);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_tool_icon(
+    buf: &mut [u32],
+    stride: i32,
+    height: i32,
+    clip: RectI,
+    rect: RectI,
+    tool: Tool,
+    fg: [u8; 3],
+    s: f32,
+) {
+    let cx = rect.x as f32 + rect.w as f32 * 0.5;
+    let cy = rect.y as f32 + rect.h as f32 * 0.5;
+    let st = (1.5 * s).max(1.2);
+    match tool {
+        Tool::Rect => {
+            let rw = (13.0 * s).round() as i32;
+            let rh = (10.0 * s).round() as i32;
+            let box_r = RectI::new(
+                (cx - rw as f32 * 0.5).round() as i32,
+                (cy - rh as f32 * 0.5).round() as i32,
+                rw,
+                rh,
+            );
+            draw_rounded_rect_stroke(buf, stride, height, clip, box_r, 1.5 * s, st, fg, 1.0);
+        }
+        Tool::Ellipse => {
+            let rx = (6.8 * s).round() as i32;
+            let ry = (5.2 * s).round() as i32;
+            draw_ellipse_outline(
+                buf,
+                stride,
+                height,
+                clip,
+                cx.round() as i32 - rx,
+                cy.round() as i32 - ry,
+                cx.round() as i32 + rx,
+                cy.round() as i32 + ry,
+                st.round().max(1.0) as i32,
+                fg,
+            );
+        }
+        Tool::Arrow => {
+            let d = 5.6 * s;
+            let x0 = cx - d;
+            let y0 = cy + d;
+            let x1 = cx + d;
+            let y1 = cy - d;
+            draw_aa_segment(buf, stride, height, clip, x0, y0, x1 - 1.5 * s, y1 + 1.5 * s, st * 0.55, fg, 1.0);
+            draw_aa_segment(buf, stride, height, clip, x1, y1, x1 - 5.2 * s, y1, st * 0.55, fg, 1.0);
+            draw_aa_segment(buf, stride, height, clip, x1, y1, x1, y1 + 5.2 * s, st * 0.55, fg, 1.0);
+        }
+        Tool::Brush => {
+            // 简洁画笔斜杆 + 笔尖
+            let r = st * 0.55;
+            draw_aa_segment(buf, stride, height, clip, cx - 5.2 * s, cy + 5.2 * s, cx + 4.8 * s, cy - 4.8 * s, r, fg, 1.0);
+            draw_aa_segment(buf, stride, height, clip, cx - 6.0 * s, cy + 6.0 * s, cx - 2.6 * s, cy + 5.2 * s, r, fg, 1.0);
+            draw_aa_segment(buf, stride, height, clip, cx - 6.0 * s, cy + 6.0 * s, cx - 5.2 * s, cy + 2.6 * s, r, fg, 1.0);
+            draw_aa_segment(buf, stride, height, clip, cx + 2.2 * s, cy - 5.2 * s, cx + 5.2 * s, cy - 2.2 * s, r, fg, 1.0);
+        }
+        Tool::Highlighter => {
+            // 粗斜笔 + 底部高亮横线
+            draw_aa_segment(buf, stride, height, clip, cx - 2.5 * s, cy + 2.2 * s, cx + 3.8 * s, cy - 4.5 * s, 2.3 * s, fg, 0.9);
+            draw_aa_segment(buf, stride, height, clip, cx - 5.8 * s, cy + 5.5 * s, cx + 5.5 * s, cy + 5.5 * s, 1.3 * s, [247, 198, 52], 1.0);
+        }
+        Tool::Mosaic => {
+            // 3x3 棋盘马赛克图标
+            let cell = (3.4 * s).round().max(2.0) as i32;
+            let gap_c = (1.2 * s).round().max(1.0) as i32;
+            let total = cell * 3 + gap_c * 2;
+            let ox = (cx - total as f32 * 0.5).round() as i32;
+            let oy = (cy - total as f32 * 0.5).round() as i32;
+            for r_i in 0..3 {
+                for c_i in 0..3 {
+                    let a = if (r_i + c_i) % 2 == 0 { 1.0 } else { 0.36 };
+                    let cr = RectI::new(
+                        ox + c_i * (cell + gap_c),
+                        oy + r_i * (cell + gap_c),
+                        cell,
+                        cell,
+                    );
+                    draw_rounded_rect_fill(buf, stride, height, clip, cr, 0.8 * s, fg, a);
+                }
+            }
+        }
+        Tool::Text => {
+            // 清晰大号「T」图标
+            let r = st * 0.58;
+            let w = 5.4 * s;
+            let h = 5.8 * s;
+            draw_aa_segment(buf, stride, height, clip, cx - w, cy - h, cx + w, cy - h, r, fg, 1.0);
+            draw_aa_segment(buf, stride, height, clip, cx, cy - h, cx, cy + h, r, fg, 1.0);
+            draw_aa_segment(buf, stride, height, clip, cx - 2.4 * s, cy + h, cx + 2.4 * s, cy + h, r, fg, 1.0);
+        }
+        Tool::Select => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_undo_redo_icon(
+    buf: &mut [u32],
+    stride: i32,
+    height: i32,
+    clip: RectI,
+    rect: RectI,
+    redo: bool,
+    fg: [u8; 3],
+    s: f32,
+) {
+    let cx = rect.x as f32 + rect.w as f32 * 0.5;
+    let cy = rect.y as f32 + rect.h as f32 * 0.5;
+    let dir = if redo { 1.0 } else { -1.0 };
+    let r = (0.85 * s).max(0.8);
+    // 顶部横杆 + 箭头 + 弯回底部
+    let tip_x = cx + dir * 5.2 * s;
+    let back_x = cx - dir * 4.5 * s;
+    let top_y = cy - 2.2 * s;
+    let bot_y = cy + 4.4 * s;
+    draw_aa_segment(buf, stride, height, clip, tip_x, top_y, back_x, top_y, r, fg, 1.0);
+    draw_aa_segment(buf, stride, height, clip, tip_x, top_y, tip_x - dir * 3.2 * s, top_y - 3.0 * s, r, fg, 1.0);
+    draw_aa_segment(buf, stride, height, clip, tip_x, top_y, tip_x - dir * 3.2 * s, top_y + 3.0 * s, r, fg, 1.0);
+    draw_aa_segment(buf, stride, height, clip, back_x, top_y, back_x - dir * 1.4 * s, cy + 1.2 * s, r, fg, 1.0);
+    draw_aa_segment(buf, stride, height, clip, back_x - dir * 1.4 * s, cy + 1.2 * s, back_x + dir * 0.8 * s, bot_y, r, fg, 1.0);
+    draw_aa_segment(buf, stride, height, clip, back_x + dir * 0.8 * s, bot_y, cx + dir * 3.0 * s, bot_y, r, fg, 1.0);
+}
+
+fn draw_cancel_icon(
+    buf: &mut [u32],
+    stride: i32,
+    height: i32,
+    clip: RectI,
+    rect: RectI,
+    fg: [u8; 3],
+    s: f32,
+) {
+    let cx = rect.x as f32 + rect.w as f32 * 0.5;
+    let cy = rect.y as f32 + rect.h as f32 * 0.5;
+    let d = 4.6 * s;
+    let r = (0.9 * s).max(0.85);
+    draw_aa_segment(buf, stride, height, clip, cx - d, cy - d, cx + d, cy + d, r, fg, 1.0);
+    draw_aa_segment(buf, stride, height, clip, cx + d, cy - d, cx - d, cy + d, r, fg, 1.0);
+}
+
+fn draw_confirm_icon(
+    buf: &mut [u32],
+    stride: i32,
+    height: i32,
+    clip: RectI,
+    rect: RectI,
+    fg: [u8; 3],
+    s: f32,
+) {
+    let cx = rect.x as f32 + rect.w as f32 * 0.5;
+    let cy = rect.y as f32 + rect.h as f32 * 0.5;
+    let r = (1.05 * s).max(0.95);
+    draw_aa_segment(buf, stride, height, clip, cx - 5.2 * s, cy + 0.4 * s, cx - 1.4 * s, cy + 4.4 * s, r, fg, 1.0);
+    draw_aa_segment(buf, stride, height, clip, cx - 1.4 * s, cy + 4.4 * s, cx + 5.8 * s, cy - 4.0 * s, r, fg, 1.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        apply_handle_drag, button_tooltip, compute_toolbar, dim_buffer, draw_selection_chrome,
+        draw_toolbar, hit_handle, render_non_text_annotation, rgb_to_bgra, Annotation, CanvasState,
+        DragHandle, MonitorBox, RectI, Tool, ToolbarAction, PALETTE,
+    };
+
+    #[test]
+    fn rect_clamping_rejects_tiny_and_preserves_right_edge_on_negative_start() {
+        let small = RectI::from_points((10, 10), (14, 30)).unwrap();
+        assert!(small.clamp_to_bounds(100, 100).is_none());
+        let neg = RectI::new(-10, -5, 40, 30);
+        assert_eq!(neg.clamp_to_bounds(100, 100), Some(RectI::new(0, 0, 30, 25)));
+        let edge = RectI::new(80, 90, 40, 40);
+        assert_eq!(edge.clamp_to_bounds(100, 100), Some(RectI::new(80, 90, 20, 10)));
+    }
+
+    #[test]
+    fn canvas_undo_redo_and_branch_clear_work() {
+        let mut canvas = CanvasState::default();
+        assert!(!canvas.can_undo());
+        assert!(!canvas.can_redo());
+
+        let a1 = Annotation::Brush {
+            points: vec![(1, 1), (10, 10)],
+            color: PALETTE[0],
+            width: 4,
+        };
+        let a2 = Annotation::Rect {
+            x0: 2,
+            y0: 2,
+            x1: 20,
+            y1: 20,
+            color: PALETTE[3],
+            width: 2,
+        };
+        canvas.push(a1.clone());
+        canvas.push(a2.clone());
+        assert!(canvas.can_undo());
+        assert!(!canvas.can_redo());
+        assert!(canvas.undo());
+        assert_eq!(canvas.items.len(), 1);
+        assert!(canvas.can_redo());
+        assert!(canvas.redo());
+        assert_eq!(canvas.items, vec![a1.clone(), a2]);
+
+        assert!(canvas.undo());
+        canvas.push(Annotation::Arrow {
+            x0: 0,
+            y0: 0,
+            x1: 30,
+            y1: 30,
+            color: PALETTE[1],
+            width: 4,
+        });
+        assert!(!canvas.can_redo());
+        assert_eq!(canvas.items.len(), 2);
+    }
+
+    #[test]
+    fn handle_hit_and_drag_resize_or_move_within_bounds() {
+        let sel = RectI::new(100, 100, 200, 150);
+        assert_eq!(hit_handle(sel, 100, 100, 1.0, true), Some(DragHandle::NW));
+        assert_eq!(hit_handle(sel, 300, 250, 1.0, true), Some(DragHandle::SE));
+        assert_eq!(hit_handle(sel, 200, 100, 1.0, true), Some(DragHandle::N));
+        assert_eq!(hit_handle(sel, 180, 180, 1.0, true), Some(DragHandle::Move));
+        assert_eq!(hit_handle(sel, 180, 180, 1.0, false), None);
+
+        let moved = apply_handle_drag(sel, DragHandle::Move, 900, -200, 500, 400);
+        assert_eq!(moved, RectI::new(300, 0, 200, 150));
+
+        let resized = apply_handle_drag(sel, DragHandle::SE, 50, -30, 500, 400);
+        assert_eq!(resized, RectI::new(100, 100, 250, 120));
+
+        // 拖过对边应平滑翻转且保持最小尺寸
+        let flipped = apply_handle_drag(sel, DragHandle::NW, 260, 0, 500, 400);
+        assert_eq!(flipped, RectI::new(300, 100, 60, 150));
+    }
+
+    #[test]
+    fn toolbar_places_inside_monitor_and_toggles_subbar_by_tool() {
+        let mon = [MonitorBox {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+            scale: 1.0,
+        }];
+        let sel = RectI::new(200, 200, 400, 300);
+        let select_tb = compute_toolbar(sel, Tool::Select, &mon, 1920, 1080);
+        assert!(select_tb.sub_bar.is_none());
+        assert!(select_tb.main_bar.y >= sel.bottom());
+        assert!(select_tb.main_bar.right() <= 1920);
+
+        let brush_tb = compute_toolbar(sel, Tool::Brush, &mon, 1920, 1080);
+        let sub = brush_tb.sub_bar.expect("画笔应显示粗细与颜色二级栏");
+        assert!(sub.y >= brush_tb.main_bar.bottom());
+        assert!(brush_tb.buttons.iter().any(|b| b.action == ToolbarAction::Color(0)));
+        assert!(brush_tb.buttons.iter().any(|b| b.action == ToolbarAction::StrokeSize(2)));
+
+        let mosaic_tb = compute_toolbar(sel, Tool::Mosaic, &mon, 1920, 1080);
+        assert!(mosaic_tb.sub_bar.is_some());
+        assert!(!mosaic_tb.buttons.iter().any(|b| matches!(b.action, ToolbarAction::Color(_))));
+
+        // 全屏选区时工具栏回落到选区内部右下角且不越界
+        let full_tb = compute_toolbar(RectI::new(0, 0, 1920, 1080), Tool::Brush, &mon, 1920, 1080);
+        assert!(full_tb.main_bar.y >= 0 && full_tb.main_bar.bottom() <= 1080);
+        let full_sub = full_tb.sub_bar.unwrap();
+        assert!(full_sub.y >= 0 && full_sub.bottom() <= 1080);
+    }
+
+    #[test]
+    fn annotations_render_inside_clip_and_mosaic_averages_blocks() {
+        let w = 80;
+        let h = 80;
+        let clip = RectI::new(10, 10, 60, 60);
+        let white = rgb_to_bgra([255, 255, 255]);
+        let mut buf = vec![white; (w * h) as usize];
+
+        // 画笔落在裁剪区外时不污染外部像素
+        render_non_text_annotation(
+            &mut buf,
+            w,
+            h,
+            clip,
+            &Annotation::Brush {
+                points: vec![(0, 0), (40, 40)],
+                color: PALETTE[0],
+                width: 6,
+            },
+        );
+        assert_eq!(buf[0], white);
+        assert_eq!(buf[(40 * w + 40) as usize], rgb_to_bgra(PALETTE[0]));
+
+        // 荧光笔保持柔和半透明混合，不覆盖成纯色
+        let mut hl_buf = vec![white; (w * h) as usize];
+        render_non_text_annotation(
+            &mut hl_buf,
+            w,
+            h,
+            clip,
+            &Annotation::Highlighter {
+                points: vec![(20, 30), (50, 30)],
+                color: PALETTE[1],
+                width: 4,
+            },
+        );
+        let hl_px = hl_buf[(30 * w + 35) as usize];
+        assert_ne!(hl_px, white);
+        assert_ne!(hl_px, rgb_to_bgra(PALETTE[1]));
+
+        // 矩形、椭圆、箭头均能正常光栅化
+        for ann in [
+            Annotation::Rect {
+                x0: 15,
+                y0: 15,
+                x1: 55,
+                y1: 55,
+                color: PALETTE[3],
+                width: 3,
+            },
+            Annotation::Ellipse {
+                x0: 18,
+                y0: 18,
+                x1: 52,
+                y1: 52,
+                color: PALETTE[2],
+                width: 3,
+            },
+            Annotation::Arrow {
+                x0: 20,
+                y0: 50,
+                x1: 55,
+                y1: 20,
+                color: PALETTE[0],
+                width: 3,
+            },
+        ] {
+            let mut b = vec![white; (w * h) as usize];
+            render_non_text_annotation(&mut b, w, h, clip, &ann);
+            assert!(b.iter().any(|&px| px != white));
+        }
+
+        // 马赛克把黑白棋盘格平均成灰色块
+        let mut mos = vec![0u32; (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let c = if (x + y) % 2 == 0 { [255, 255, 255] } else { [0, 0, 0] };
+                mos[(y * w + x) as usize] = rgb_to_bgra(c);
+            }
+        }
+        render_non_text_annotation(
+            &mut mos,
+            w,
+            h,
+            clip,
+            &Annotation::Mosaic {
+                points: vec![(32, 32)],
+                radius: 12,
+                block: 8,
+            },
+        );
+        let cell_px = mos[(32 * w + 32) as usize];
+        let [b, g, r, a] = cell_px.to_le_bytes();
+        assert_eq!(a, 255);
+        assert!((110..=145).contains(&b));
+        assert_eq!(b, g);
+        assert_eq!(g, r);
+        assert_eq!(mos[(33 * w + 33) as usize], cell_px);
+
+        // 工具栏和选区装饰绘制不越界崩溃
+        let dimmed = dim_buffer(&[white]);
+        assert!(dimmed[0] != white);
+        let mut ui = vec![white; 800 * 600];
+        let sel = RectI::new(100, 100, 300, 200);
+        let tb = compute_toolbar(sel, Tool::Brush, &[], 800, 600);
+        draw_selection_chrome(&mut ui, 800, 600, sel, 1.0, true);
+        draw_toolbar(&mut ui, 800, 600, &tb, Tool::Brush, 0, 1, true, false, Some(ToolbarAction::Confirm));
+        assert_eq!(button_tooltip(ToolbarAction::Tool(Tool::Brush), false), "画笔");
+        assert_eq!(button_tooltip(ToolbarAction::Tool(Tool::Brush), true), "Brush");
+    }
+}
