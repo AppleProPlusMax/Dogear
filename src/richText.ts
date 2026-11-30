@@ -91,9 +91,10 @@ function plain(text: string): Piece {
 
 function findMatches(head: string, queryLower: string): [number, number][] {
   const ranges: [number, number][] = [];
-  if (!queryLower || queryLower.length > head.length) return ranges;
+  if (!queryLower || !head) return ranges;
   const lowered = head.toLowerCase();
   if (lowered.length === head.length) {
+    if (queryLower.length > head.length) return ranges;
     let from = 0;
     while (from <= lowered.length - queryLower.length) {
       const at = lowered.indexOf(queryLower, from);
@@ -103,15 +104,33 @@ function findMatches(head: string, queryLower: string): [number, number][] {
     }
     return ranges;
   }
-  let index = 0;
-  const last = head.length - queryLower.length;
-  while (index <= last) {
-    if (head.slice(index, index + queryLower.length).toLowerCase() === queryLower) {
-      ranges.push([index, index + queryLower.length]);
-      index += queryLower.length;
-    } else {
-      index += 1;
+  // 某些 Unicode 字符（如土耳其语 İ → i\u0307）小写化后 UTF-16 长度会变化，建立映射表保证不漏高亮。
+  const lowerStartToOrig: number[] = [];
+  const lowerEndToOrig: number[] = [];
+  let folded = "";
+  for (let i = 0; i < head.length; ) {
+    const cp = head.codePointAt(i)!;
+    const step = cp > 0xffff ? 2 : 1;
+    const piece = head.slice(i, i + step).toLowerCase();
+    for (let k = 0; k < piece.length; k += 1) {
+      lowerStartToOrig.push(i);
+      lowerEndToOrig.push(i + step);
     }
+    folded += piece;
+    i += step;
+  }
+  let from = 0;
+  while (from <= folded.length - queryLower.length) {
+    const at = folded.indexOf(queryLower, from);
+    if (at < 0) break;
+    const origStart = lowerStartToOrig[at];
+    const origEnd = lowerEndToOrig[at + queryLower.length - 1];
+    if (ranges.length > 0 && origStart < ranges[ranges.length - 1][1]) {
+      ranges[ranges.length - 1][1] = Math.max(ranges[ranges.length - 1][1], origEnd);
+    } else {
+      ranges.push([origStart, origEnd]);
+    }
+    from = at + queryLower.length;
   }
   return ranges;
 }
@@ -147,11 +166,9 @@ export function colorizeJson(text: string): Piece[] {
       plainAt = index;
       continue;
     }
-    if (ch === "-" || (ch >= "0" && ch <= "9")) {
+    if ((ch === "-" && isDigit(text[index + 1] ?? "")) || isDigit(ch)) {
       const start = index;
-      index += 1;
-      while (index < text.length && isNumberChar(text[index])) index += 1;
-      if (text.slice(start, index) === "-") continue;
+      index = consumeNumber(text, ch === "-" ? index + 1 : index);
       flush(start);
       out.push({ text: text.slice(start, index), hit: false, tone: "num" });
       plainAt = index;
@@ -227,8 +244,8 @@ export function colorizeSql(text: string): Piece[] {
   return out;
 }
 
-function isNumberChar(ch: string): boolean {
-  return (ch >= "0" && ch <= "9") || ch === "." || ch === "e" || ch === "E" || ch === "+" || ch === "-";
+function isDigit(ch: string): boolean {
+  return ch >= "0" && ch <= "9";
 }
 
 function isIdent(ch: string): boolean {
@@ -411,7 +428,19 @@ function consumeNumber(text: string, index: number): number {
     while (cursor < text.length && isHex(text[cursor])) cursor += 1;
     return cursor;
   }
-  while (cursor < text.length && isNumberChar(text[cursor])) cursor += 1;
+  while (cursor < text.length && isDigit(text[cursor])) cursor += 1;
+  if (text[cursor] === "." && (cursor === index || isDigit(text[cursor + 1] ?? ""))) {
+    cursor += 1;
+    while (cursor < text.length && isDigit(text[cursor])) cursor += 1;
+  }
+  if (text[cursor] === "e" || text[cursor] === "E") {
+    let exp = cursor + 1;
+    if (text[exp] === "+" || text[exp] === "-") exp += 1;
+    if (isDigit(text[exp] ?? "")) {
+      cursor = exp + 1;
+      while (cursor < text.length && isDigit(text[cursor])) cursor += 1;
+    }
+  }
   return cursor;
 }
 
@@ -484,7 +513,10 @@ function colorizeCss(text: string): Piece[] {
       plainAt = index;
       continue;
     }
-    if (isIdent(ch) || (ch === "-" && isIdent(text[index + 1] ?? ""))) {
+    if (
+      isIdent(ch) ||
+      (ch === "-" && (isIdent(text[index + 1] ?? "") || (text[index + 1] === "-" && isIdent(text[index + 2] ?? ""))))
+    ) {
       const start = index;
       index += 1;
       while (index < text.length && (isIdent(text[index]) || text[index] === "-")) index += 1;
@@ -514,12 +546,20 @@ function hexColorEnd(text: string, index: number): number {
 
 function isCssNumberStart(text: string, index: number): boolean {
   const ch = text[index];
-  if (ch >= "0" && ch <= "9") return !isIdent(index > 0 ? text[index - 1] : "");
-  return ch === "." && (text[index + 1] ?? "") >= "0" && (text[index + 1] ?? "") <= "9";
+  const prev = index > 0 ? text[index - 1] : "";
+  if (isDigit(ch)) return !isIdent(prev);
+  if (ch === ".") return !isIdent(prev) && isDigit(text[index + 1] ?? "");
+  if (ch === "-") {
+    if (isIdent(prev) || prev === "-") return false;
+    const next = text[index + 1] ?? "";
+    return isDigit(next) || (next === "." && isDigit(text[index + 2] ?? ""));
+  }
+  return false;
 }
 
 function consumeCssNumber(text: string, index: number): number {
-  const cursor = consumeNumber(text, index);
+  const start = text[index] === "-" ? index + 1 : index;
+  const cursor = consumeNumber(text, start);
   if (text[cursor] === "%") return cursor + 1;
   let end = cursor;
   while (end < text.length && isIdent(text[end])) end += 1;
@@ -557,7 +597,7 @@ function colorizeHtml(text: string): Piece[] {
         const ch = text[index];
         if (ch === '"' || ch === "'") {
           const start = index;
-          index = consumeQuoted(text, index, ch);
+          index = consumeHtmlQuoted(text, index, ch);
           flush(start);
           out.push({ text: text.slice(start, index), hit: false, tone: "str" });
           plainAt = index;
@@ -581,6 +621,15 @@ function colorizeHtml(text: string): Piece[] {
   }
   flush(text.length);
   return out;
+}
+
+function consumeHtmlQuoted(text: string, index: number, quote: string): number {
+  let cursor = index + 1;
+  while (cursor < text.length) {
+    if (text[cursor] === quote) return cursor + 1;
+    cursor += 1;
+  }
+  return text.length;
 }
 
 function isTagStart(text: string, index: number): boolean {

@@ -55,3 +55,9 @@ test("type, ocr, and pin narrow the match", () => {
   assert.equal(clipMatches(clip, parseSearch("pin:error"), text), false);
   assert.equal(clipMatches(clip, parseSearch("pin:"), text), false);
 });
+
+test("type aliases do not leak Object.prototype properties", () => {
+  assert.equal(parseSearch("type:constructor").language, "constructor");
+  assert.equal(parseSearch("type:__proto__").language, "__proto__");
+  assert.equal(parseSearch("type:toString").language, "tostring");
+});

@@ -24,8 +24,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
     ShowWindow, TranslateMessage, UpdateLayeredWindow, GWLP_USERDATA, IDC_CROSS, MSG,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOW,
-    ULW_ALPHA, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_SETCURSOR,
-    WM_TIMER,
+    ULW_ALPHA, WM_CANCELMODE, WM_CAPTURECHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_SETCURSOR, WM_TIMER,
     WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -80,7 +80,11 @@ pub fn begin(app: &AppHandle) {
             return;
         };
         if plan.on_screen {
-            panel::hide(&app);
+            if plan.auto_hide {
+                panel::hide(&app);
+            } else {
+                panel::hide_temporarily(&app);
+            }
             // 等面板从屏幕上消失，避免框选层或截图像素里带上它。
             thread::sleep(Duration::from_millis(60));
         }
@@ -448,6 +452,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     }
     if msg == WM_MOUSEMOVE && overlay.dragging.get() {
         overlay.cursor.set(client_point(lparam));
+        overlay.present(hwnd);
+        return LRESULT(0);
+    }
+    if (msg == WM_CAPTURECHANGED || msg == WM_CANCELMODE) && overlay.dragging.get() {
+        overlay.dragging.set(false);
         overlay.present(hwnd);
         return LRESULT(0);
     }

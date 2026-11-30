@@ -14,27 +14,27 @@ export type SearchClip = {
   ocrText: string | null;
 };
 
-const TYPE_ALIASES: Record<string, string> = {
-  javascript: "js",
-  typescript: "ts",
-  py: "python",
-  sh: "shell",
-  bash: "shell",
-  zsh: "shell",
-  "c++": "cpp",
-  cxx: "cpp",
-  htm: "html",
-  url: "link",
-  img: "image",
-  pic: "image",
-  photo: "image",
-  txt: "text",
-  plain: "text",
-};
+const TYPE_ALIASES = new Map<string, string>([
+  ["javascript", "js"],
+  ["typescript", "ts"],
+  ["py", "python"],
+  ["sh", "shell"],
+  ["bash", "shell"],
+  ["zsh", "shell"],
+  ["c++", "cpp"],
+  ["cxx", "cpp"],
+  ["htm", "html"],
+  ["url", "link"],
+  ["img", "image"],
+  ["pic", "image"],
+  ["photo", "image"],
+  ["txt", "text"],
+  ["plain", "text"],
+]);
 
 function normalizeType(raw: string): string {
   const lower = raw.toLowerCase();
-  return TYPE_ALIASES[lower] ?? lower;
+  return TYPE_ALIASES.get(lower) ?? lower;
 }
 
 /** 前缀只在整段搜索的开头生效。type:json 后面还可以跟要找的词。 */

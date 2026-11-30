@@ -12,7 +12,24 @@ use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
 
 /// 列表缩略图的最大边长。按两倍像素密度给 160px 的槽位留余量。
 const THUMB_MAX_EDGE: u32 = 320;
+/// 超过这个像素数就不解码/收录，避免超大图耗尽内存。
+pub const MAX_PIXELS: i64 = 64_000_000;
+/// 原始 PNG 字节上限（32 MiB），防止恶意或异常超大压缩图撑爆内存。
+pub const MAX_PNG_BYTES: usize = 32 * 1024 * 1024;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// 解析 PNG 的 IHDR 头获取宽高，不解码像素；无效签名或头结构返回 None。
+pub fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
+    let height = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some((width, height))
+}
 
 /// 原子写盘：先写同目录临时文件再替换目标，避免并发读到半截文件或断电写坏。
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -47,11 +64,17 @@ pub struct Saved {
 
 /// 原图与缩略图都写在 `%APPDATA%\com.daihao.dogear\images\` 下，文件名用内容哈希。
 pub fn save(app: &AppHandle, png: &[u8], hash: &str) -> Result<Saved, String> {
+    if png.len() > MAX_PNG_BYTES {
+        return Err("图片体积过大".into());
+    }
     let decoder = open_decoder(png)?;
     let width = decoder.PixelWidth().map_err(|err| err.to_string())?;
     let height = decoder.PixelHeight().map_err(|err| err.to_string())?;
     if width == 0 || height == 0 {
         return Err("图片尺寸为 0".into());
+    }
+    if i64::from(width) * i64::from(height) > MAX_PIXELS {
+        return Err("图片像素过大".into());
     }
     let dir = image_dir(app)?;
     std::fs::create_dir_all(&dir).map_err(|err| format!("无法创建图片目录: {err}"))?;
@@ -131,11 +154,17 @@ pub fn encode(width: u32, height: u32, bgra: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 pub fn decode(png: &[u8]) -> Result<Decoded, String> {
+    if png.len() > MAX_PNG_BYTES {
+        return Err("图片体积过大".into());
+    }
     let decoder = open_decoder(png)?;
     let width = decoder.PixelWidth().map_err(|err| err.to_string())?;
     let height = decoder.PixelHeight().map_err(|err| err.to_string())?;
     if width == 0 || height == 0 {
         return Err("图片尺寸为 0".into());
+    }
+    if i64::from(width) * i64::from(height) > MAX_PIXELS {
+        return Err("图片像素过大".into());
     }
     let transform = BitmapTransform::new().map_err(|err| err.to_string())?;
     let provider = decoder
@@ -560,5 +589,21 @@ mod tests {
         super::ensure_thumbnail(&orig, &thumb).unwrap();
         assert!(thumb.is_file());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn png_dimensions_parses_ihdr_and_rejects_corrupt_or_zero() {
+        let bgra = vec![255u8; 3 * 5 * 4];
+        let png = encode(3, 5, &bgra).unwrap();
+        assert_eq!(super::png_dimensions(&png), Some((3, 5)));
+        assert_eq!(super::png_dimensions(b"\x89PNGtruncated"), None);
+        let mut zero_w = png.clone();
+        zero_w[16..20].copy_from_slice(&0u32.to_be_bytes());
+        assert_eq!(super::png_dimensions(&zero_w), None);
+        let mut huge = png;
+        huge[16..20].copy_from_slice(&10_000u32.to_be_bytes());
+        huge[20..24].copy_from_slice(&10_000u32.to_be_bytes());
+        let (w, h) = super::png_dimensions(&huge).unwrap();
+        assert!(i64::from(w) * i64::from(h) > super::MAX_PIXELS);
     }
 }

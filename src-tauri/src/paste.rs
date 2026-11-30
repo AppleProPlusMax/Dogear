@@ -2,7 +2,7 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -12,8 +12,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow,
-    SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+    AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId,
+    IsIconic, IsWindow, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
 };
 
 use crate::clipboard;
@@ -207,17 +207,33 @@ pub async fn paste_clip(
 fn paste_into(app: AppHandle, data: Payload, hwnd: isize) -> Result<(), String> {
     let _gate = try_clipboard_action()?;
     write_payload(&data)?;
-    if !can_auto_paste(hwnd, target_pid(hwnd), std::process::id(), window_exists(hwnd)) {
+    let pid = target_pid(hwnd);
+    if !can_auto_paste(hwnd, pid, std::process::id(), window_exists(hwnd)) {
         return Err("已复制，请手动粘贴".into());
     }
-    crate::panel::hide(&app);
-    thread::sleep(Duration::from_millis(40));
+    // 趁本窗口仍持有前景锁时把前景权移交给目标进程，再临时藏起面板，避免先隐藏后失权导致跨窗粘贴失败。
+    if let Some(state) = app.try_state::<Mutex<AppState>>() {
+        if let Ok(mut guard) = state.lock() {
+            guard.ignore_blur_until = crate::state::now_ms() + 500;
+        }
+    }
     let target = HWND(hwnd as *mut std::ffi::c_void);
-    if !unsafe { focus_for_paste(target) } {
+    unsafe {
+        let _ = AllowSetForegroundWindow(pid);
+        focus_window(target);
+    }
+    crate::panel::hide_temporarily(&app);
+    thread::sleep(Duration::from_millis(40));
+    let focused = unsafe { GetForegroundWindow() == target || focus_for_paste(target) };
+    if !focused {
         crate::panel::reveal_after_failed_paste(&app);
         return Err("已复制，请手动粘贴".into());
     }
-    unsafe { send_ctrl_v() }.map_err(|err| format!("已复制，请手动粘贴（{err}）"))
+    if let Err(err) = unsafe { send_ctrl_v() } {
+        crate::panel::reveal_after_failed_paste(&app);
+        return Err(format!("已复制，请手动粘贴（{err}）"));
+    }
+    Ok(())
 }
 
 fn can_auto_paste(hwnd: isize, target_pid: u32, our_pid: u32, window_exists: bool) -> bool {

@@ -119,7 +119,9 @@ let thumbTicket = 0;
 const titleCache = new Map<number, string>();
 const searchCache = new Map<number, { text: SearchText; content: string; ocr: string; source: string }>();
 const pendingChanges: ClipsChanged[] = [];
+const pendingPruned: number[] = [];
 const pendingOcr = new Map<number, OcrUpdate>();
+const PENDING_OCR_LIMIT = 64;
 let historyReady = false;
 const fullImages = ref<Record<number, string>>({});
 const fullImageOrder: number[] = [];
@@ -405,7 +407,15 @@ function scrollSelectedIntoView() {
   if (!el) return;
   const index = flatRows.value.findIndex((row) => row.type === "item" && row.index === selected.value);
   if (index < 0) return;
-  const next = revealScroll(rowLayout.value.offsets[index], ITEM_H, el.scrollTop, el.clientHeight);
+  let itemTop = rowLayout.value.offsets[index];
+  let itemHeight = ITEM_H;
+  if (selected.value === 0) {
+    itemTop = 0;
+  } else if (index > 0 && flatRows.value[index - 1].type === "group" && itemTop < el.scrollTop) {
+    itemTop = rowLayout.value.offsets[index - 1];
+    itemHeight = ITEM_H + (rowLayout.value.offsets[index] - itemTop);
+  }
+  const next = revealScroll(itemTop, itemHeight, el.scrollTop, el.clientHeight);
   if (next !== el.scrollTop) {
     el.scrollTop = next;
     scrollTop.value = next;
@@ -432,6 +442,9 @@ watch(listEl, (el, _, onCleanup) => {
   });
   observer.observe(el);
   listHeight.value = el.clientHeight;
+  if (selected.value > 0) {
+    nextTick(() => scrollSelectedIntoView());
+  }
   onCleanup(() => observer.disconnect());
 });
 
@@ -520,12 +533,22 @@ function applySteps(steps: ClipsChanged["steps"]) {
       pendingOcr.delete(step.clip.id);
     }
     searchCache.delete(step.clip.id);
+    thumbMiss.delete(step.clip.id);
     next.unshift(step.clip);
     if (step.clip.kind !== "image") titleCache.set(step.clip.id, firstLine(step.clip.content));
   }
   clips.value = next;
   restoreSelection(activeId);
   void loadFullImage();
+}
+
+function applyPruned(removedIds: number[]) {
+  const gone = new Set(removedIds);
+  if (!gone.size) return;
+  const activeId = current.value?.id ?? null;
+  clips.value = clips.value.filter((clip) => !gone.has(clip.id));
+  for (const id of gone) dropClipCache(id);
+  restoreSelection(activeId);
 }
 
 function onClipsChanged(payload: ClipsChanged) {
@@ -539,15 +562,23 @@ function applyOcr(update: OcrUpdate) {
   searchCache.delete(update.id);
   const clip = clips.value.find((item) => item.id === update.id);
   if (!clip) return false;
+  const activeId = current.value?.id ?? null;
   clip.ocrStatus = update.ocrStatus;
   clip.ocrText = update.ocrText;
   clip.ocrLang = update.ocrLang;
   pendingOcr.delete(update.id);
+  restoreSelection(activeId);
   return true;
 }
 
 function onOcrUpdated(update: OcrUpdate) {
-  if (!historyReady || !applyOcr(update)) pendingOcr.set(update.id, update);
+  if (!historyReady || !applyOcr(update)) {
+    if (pendingOcr.size >= PENDING_OCR_LIMIT && !pendingOcr.has(update.id)) {
+      const oldest = pendingOcr.keys().next().value;
+      if (oldest !== undefined) pendingOcr.delete(oldest);
+    }
+    pendingOcr.set(update.id, update);
+  }
 }
 
 async function loadVisibleThumbs() {
@@ -611,7 +642,9 @@ async function loadFullImage() {
     if (!clips.value.some((item) => item.id === id)) return;
     storeBoundedImage(fullImages.value, fullImageOrder, id, url, FULL_IMAGE_CACHE_LIMIT);
   } catch (err) {
-    showNotice(err instanceof Error ? err.message : String(err));
+    if (current.value?.id === id) {
+      showNotice(err instanceof Error ? err.message : String(err));
+    }
   } finally {
     fullImagePending.delete(id);
   }
@@ -662,7 +695,21 @@ function clipView(clip: Clip | undefined) {
 }
 
 function focusSearch() {
-  nextTick(() => searchEl.value?.focus());
+  if (settingsStore.guideOpen || view.value !== "history") return;
+  nextTick(() => {
+    if (settingsStore.guideOpen || view.value !== "history") return;
+    searchEl.value?.focus();
+  });
+}
+
+function restorePanelFocusIfLost() {
+  nextTick(() => {
+    if (view.value !== "history" || settingsStore.guideOpen) return;
+    const active = document.activeElement;
+    if (!active || active === document.body || active === document.documentElement) {
+      focusPanel();
+    }
+  });
 }
 
 async function pasteSelected(asText = false) {
@@ -707,12 +754,15 @@ async function toggleFavorite() {
   const clip = current.value;
   if (!clip || togglingPin) return;
   togglingPin = true;
+  const id = clip.id;
   try {
-    const pinned = await toggleClipPin(clip.id);
-    clip.pinned = pinned;
-    if (filter.value === "kept" && !clip.pinned && selected.value >= filtered.value.length) {
+    const pinned = await toggleClipPin(id);
+    const target = clips.value.find((item) => item.id === id);
+    if (target) target.pinned = pinned;
+    if (selected.value >= filtered.value.length) {
       selected.value = Math.max(0, filtered.value.length - 1);
     }
+    restorePanelFocusIfLost();
   } catch (err) {
     showNotice(err instanceof Error ? err.message : String(err));
   } finally {
@@ -735,6 +785,7 @@ async function deleteSelected() {
       selected.value = Math.max(0, filtered.value.length - 1);
     }
     showNotice(t("removedItem"));
+    restorePanelFocusIfLost();
   } catch (err) {
     showNotice(err instanceof Error ? err.message : String(err));
   } finally {
@@ -746,17 +797,27 @@ async function recognizeSelected() {
   const clip = current.value;
   if (!clip || clip.kind !== "image" || clip.ocrStatus === "pending") return;
   clearNotice();
+  const id = clip.id;
+  const previousStatus = clip.ocrStatus;
+  const previousText = clip.ocrText;
+  const previousLang = clip.ocrLang;
   try {
-    const previousStatus = clip.ocrStatus;
-    const previousText = clip.ocrText;
-    const previousLang = clip.ocrLang;
     clip.ocrStatus = "pending";
     clip.ocrText = null;
     clip.ocrLang = null;
-    await retryOcr(clip.id).catch((err) => {
-      clip.ocrStatus = previousStatus;
-      clip.ocrText = previousText;
-      clip.ocrLang = previousLang;
+    searchCache.delete(id);
+    if (selected.value >= filtered.value.length) {
+      selected.value = Math.max(0, filtered.value.length - 1);
+    }
+    restorePanelFocusIfLost();
+    await retryOcr(id).catch((err) => {
+      const target = clips.value.find((item) => item.id === id);
+      if (target) {
+        target.ocrStatus = previousStatus;
+        target.ocrText = previousText;
+        target.ocrLang = previousLang;
+        searchCache.delete(id);
+      }
       throw err;
     });
   } catch (err) {
@@ -784,6 +845,7 @@ function closeImage(event?: Event) {
   }
   imageOpen.value = false;
   syncImageViewerFlag(false);
+  restorePanelFocusIfLost();
 }
 
 watch(
@@ -832,7 +894,7 @@ function focusedActionButton(event: KeyboardEvent) {
 }
 
 function onKeydown(event: KeyboardEvent) {
-  if (event.isComposing || event.keyCode === 229 || settingsStore.guideOpen) return;
+  if (view.value !== "history" || event.isComposing || event.keyCode === 229 || settingsStore.guideOpen) return;
   if (imageOpen.value) {
     if (event.key === "Escape") closeImage();
     event.preventDefault();
@@ -1100,6 +1162,7 @@ onMounted(async () => {
     clockNow.value = Date.now();
   }, 60_000);
   window.addEventListener("keydown", onEscape, true);
+  window.addEventListener("keydown", onKeydown);
   window.addEventListener("pointerdown", swallowDismissFollowup, true);
   window.addEventListener("click", swallowDismissFollowup, true);
   if (!("__TAURI_INTERNALS__" in window)) return;
@@ -1108,12 +1171,11 @@ onMounted(async () => {
     await Promise.all([
       registerListener(
         listen<{ removedIds: number[] }>("history-pruned", (event) => {
-          const gone = new Set(event.payload.removedIds);
-          if (!gone.size) return;
-          const activeId = current.value?.id ?? null;
-          clips.value = clips.value.filter((clip) => !gone.has(clip.id));
-          for (const id of gone) dropClipCache(id);
-          restoreSelection(activeId);
+          if (!historyReady) {
+            pendingPruned.push(...event.payload.removedIds);
+            return;
+          }
+          applyPruned(event.payload.removedIds);
         }),
       ),
       registerListener(
@@ -1134,6 +1196,9 @@ onMounted(async () => {
           query.value = "";
           filter.value = "all";
           selected.value = 0;
+          anchorId = 0;
+          scrollTop.value = 0;
+          if (listEl.value) listEl.value.scrollTop = 0;
           clearNotice();
           focusSearch();
         }),
@@ -1147,6 +1212,11 @@ onMounted(async () => {
       registerListener(
         listen("close-settings", () => {
           if (view.value === "settings") showHistory();
+        }),
+      ),
+      registerListener(
+        listen("close-guide", () => {
+          if (settingsStore.guideOpen) void settingsStore.finishGuide();
         }),
       ),
       registerListener(
@@ -1184,7 +1254,10 @@ onMounted(async () => {
     historyReady = true;
     const batch = pendingChanges.splice(0);
     applySteps(batch.flatMap((item) => item.steps));
-    for (const update of [...pendingOcr.values()]) applyOcr(update);
+    if (pendingPruned.length) applyPruned(pendingPruned.splice(0));
+    for (const update of [...pendingOcr.values()]) {
+      if (!applyOcr(update)) pendingOcr.delete(update.id);
+    }
     focusSearch();
   }
 });
@@ -1194,6 +1267,7 @@ onUnmounted(() => {
   window.clearTimeout(noticeTimer);
   window.clearInterval(clockTimer);
   window.removeEventListener("keydown", onEscape, true);
+  window.removeEventListener("keydown", onKeydown);
   window.removeEventListener("pointerdown", swallowDismissFollowup, true);
   window.removeEventListener("click", swallowDismissFollowup, true);
   window.removeEventListener("mousedown", onDragPointerDown, true);
@@ -1204,7 +1278,7 @@ onUnmounted(() => {
 
 <template>
   <SettingsView v-if="view === 'settings'" @back="showHistory" />
-  <main v-else ref="panelEl" class="panel" tabindex="-1" @keydown="onKeydown">
+  <main v-else ref="panelEl" class="panel" tabindex="-1">
     <header class="top" data-tauri-drag-region>
       <div class="brand" data-tauri-drag-region>
         <img :src="markUrl" alt="" />
@@ -1521,6 +1595,7 @@ onUnmounted(() => {
     </footer>
     <ImageViewerModal
       :open="imageOpen && Boolean(current && currentImage)"
+      :clip-id="current?.id ?? null"
       :src="currentImage"
       :alt="current ? imageSize(current) : ''"
       :label="t('viewImage')"
@@ -1626,6 +1701,10 @@ onUnmounted(() => {
   display: flex;
   flex: none;
   cursor: grab;
+}
+.search-icon svg,
+.privacy svg {
+  pointer-events: none;
 }
 .search {
   height: 46px;

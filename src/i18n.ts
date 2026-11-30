@@ -143,6 +143,7 @@ const zh = {
   ignoredPlaceholder: "例如 WeChat.exe",
   addApp: "添加",
   removeApp: "移除 {name}",
+  invalidAppName: "请输入有效的程序名，例如 WeChat.exe",
   showSource: "显示来源",
   showSourceHint: "在列表和预览里显示这段内容是从哪个程序复制的。",
 };
@@ -287,6 +288,7 @@ const en: typeof zh = {
   ignoredPlaceholder: "e.g. WeChat.exe",
   addApp: "Add",
   removeApp: "Remove {name}",
+  invalidAppName: "Enter a valid process name, such as WeChat.exe",
   showSource: "Show source",
   showSourceHint: "Show which app a copy came from in the list and the preview.",
 };

@@ -3,6 +3,7 @@ import { computed, ref, watch } from "vue";
 
 const props = defineProps<{
   open: boolean;
+  clipId?: number | null;
   src: string;
   alt: string;
   label: string;
@@ -46,9 +47,9 @@ function clampOffset(x: number, y: number, scale: number) {
 }
 
 watch(
-  () => [props.open, props.src] as const,
-  ([isOpen]) => {
-    if (isOpen) resetViewer();
+  () => [props.open, props.clipId] as const,
+  ([isOpen, id], [wasOpen, prevId]) => {
+    if (isOpen && (!wasOpen || id !== prevId)) resetViewer();
   },
 );
 
@@ -157,6 +158,7 @@ function onViewerPointerUp(event: PointerEvent) {
   inset: 0;
   z-index: 3;
   display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
   place-items: center;
   overflow: hidden;
   padding: 16px;
@@ -167,6 +169,8 @@ function onViewerPointerUp(event: PointerEvent) {
 .viewer img {
   position: relative;
   z-index: 0;
+  min-width: 0;
+  min-height: 0;
   max-width: 100%;
   max-height: 100%;
   object-fit: contain;

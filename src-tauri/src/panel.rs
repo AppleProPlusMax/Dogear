@@ -12,16 +12,31 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::SetWindowRgn;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
+    GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
 };
 
 use crate::paste;
 use crate::state::{self, AppState};
 
 static ESCAPE_WANTED: AtomicBool = AtomicBool::new(false);
+static GUIDE_OPEN: AtomicBool = AtomicBool::new(false);
 static VIEWER_OPEN: AtomicBool = AtomicBool::new(false);
 static SETTINGS_OPEN: AtomicBool = AtomicBool::new(false);
 static SEARCH_NONEMPTY: AtomicBool = AtomicBool::new(false);
+
+#[tauri::command]
+pub fn set_guide_open(open: bool) {
+    GUIDE_OPEN.store(open, Ordering::SeqCst);
+}
+
+/// 首次引导层打开时，Esc 先关闭引导层，不直接隐藏整个窗口。
+pub fn close_guide_if_open(app: &AppHandle) -> bool {
+    if !GUIDE_OPEN.swap(false, Ordering::SeqCst) {
+        return false;
+    }
+    let _ = app.emit("close-guide", ());
+    true
+}
 
 pub fn set_viewer_open(open: bool) {
     VIEWER_OPEN.store(open, Ordering::SeqCst);
@@ -72,8 +87,14 @@ fn escape_lock() -> &'static Mutex<()> {
 /// 面板可见时才占用 Esc。注册必须离开主线程，否则会和快捷键回调互相卡住。
 fn set_escape(app: &AppHandle, enabled: bool) {
     ESCAPE_WANTED.store(enabled, Ordering::SeqCst);
+    if !crate::settings::shortcuts_available() {
+        return;
+    }
     let app = app.clone();
     thread::spawn(move || {
+        if !crate::settings::shortcuts_available() {
+            return;
+        }
         let _guard = escape_lock().lock().unwrap_or_else(|err| err.into_inner());
         let shortcuts = app.global_shortcut();
         let want = ESCAPE_WANTED.load(Ordering::SeqCst);
@@ -110,9 +131,35 @@ pub fn capture_foreground(state: &Mutex<AppState>) {
     if pid == 0 || pid == std::process::id() {
         return;
     }
+    let class = window_class_name(hwnd);
+    if is_shell_chrome_class(&class) {
+        return;
+    }
     if let Ok(mut guard) = state.lock() {
         guard.previous_hwnd = hwnd.0 as isize;
     }
+}
+
+fn window_class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+
+/// 托盘或任务栏这类系统壳层窗口不是有效的粘贴目标，记录它们会覆盖用户刚才所在的应用。
+fn is_shell_chrome_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "Progman"
+            | "WorkerW"
+    )
 }
 
 pub fn toggle(app: &AppHandle) {
@@ -167,6 +214,20 @@ pub fn hide(app: &AppHandle) {
     let _ = close_viewer_if_open(app);
     let _ = close_settings_if_open(app);
     set_search_nonempty(false);
+    set_escape(app, false);
+    if let Some(window) = app.get_webview_window("main") {
+        if window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false) {
+            if let Ok(pos) = window.outer_position() {
+                crate::settings::save_window_position(app, pos.x, pos.y);
+            }
+        }
+        let _ = window.hide();
+    }
+    crate::settings::abort_shortcut_capture(app);
+}
+
+/// 为截图（常驻模式）或自动粘贴临时隐藏窗口：保留搜索框与设置页状态，恢复后 Esc 行为保持一致。
+pub fn hide_temporarily(app: &AppHandle) {
     set_escape(app, false);
     if let Some(window) = app.get_webview_window("main") {
         if window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false) {
@@ -341,6 +402,7 @@ pub fn hide_panel(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 pub fn minimize_panel(app: AppHandle) -> Result<(), String> {
     let window = app.get_webview_window("main").ok_or("缺少主窗口".to_string())?;
+    crate::settings::abort_shortcut_capture(&app);
     set_escape(&app, false);
     window.minimize().map_err(|err| format!("无法缩小窗口: {err}"))
 }
@@ -391,6 +453,11 @@ pub fn refocus_after_drag(app: AppHandle) {
             thread::sleep(std::time::Duration::from_millis(16));
         }
         thread::sleep(std::time::Duration::from_millis(32));
+        if let Some(state) = app.try_state::<Mutex<AppState>>() {
+            if let Ok(mut guard) = state.lock() {
+                guard.drag_blur_until = 0;
+            }
+        }
         let Some(window) = app.get_webview_window("main") else {
             return;
         };
@@ -402,6 +469,10 @@ pub fn refocus_after_drag(app: AppHandle) {
         }
         let _ = window.set_focus();
     });
+}
+
+pub fn is_left_button_down() -> bool {
+    left_button_down()
 }
 
 fn left_button_down() -> bool {
@@ -519,8 +590,8 @@ pub async fn delete_clip(app: AppHandle, id: i64) -> Result<(), String> {
             unused_image_hashes(&guard.clips, std::slice::from_ref(&removed))
         };
         crate::storage::delete_saved(&[id]);
-        drop(_mutation);
         crate::images::remove_hashes(&app, &hashes);
+        drop(_mutation);
         Ok(())
     })
     .await
@@ -584,8 +655,8 @@ pub async fn clear_clips(app: AppHandle) -> Result<(), String> {
             (removed_ids, hashes)
         };
         crate::storage::delete_saved(&removed_ids);
-        drop(_mutation);
         crate::images::remove_hashes(&app_for_task, &hashes);
+        drop(_mutation);
         Ok(removed_ids)
     })
     .await
@@ -677,6 +748,26 @@ fn active_monitor(window: &tauri::WebviewWindow) -> Option<tauri::Monitor> {
         .or_else(|| window.primary_monitor().ok().flatten())
 }
 
+fn target_window_size(window: &tauri::WebviewWindow, monitor: &tauri::Monitor) -> PhysicalSize<u32> {
+    let win = window
+        .outer_size()
+        .unwrap_or(tauri::PhysicalSize::new(780, 640));
+    let from_scale = window.scale_factor().unwrap_or(1.0);
+    let to_scale = monitor.scale_factor();
+    scale_window_size(win.width, win.height, from_scale, to_scale)
+}
+
+fn scale_window_size(width: u32, height: u32, from_scale: f64, to_scale: f64) -> PhysicalSize<u32> {
+    if from_scale <= 0.0 || to_scale <= 0.0 || (from_scale - to_scale).abs() < 0.01 {
+        return PhysicalSize::new(width, height);
+    }
+    let ratio = to_scale / from_scale;
+    PhysicalSize::new(
+        ((width as f64) * ratio).round().max(1.0) as u32,
+        ((height as f64) * ratio).round().max(1.0) as u32,
+    )
+}
+
 fn clamp_to_monitor(
     window: &tauri::WebviewWindow,
     monitor: Option<tauri::Monitor>,
@@ -687,9 +778,7 @@ fn clamp_to_monitor(
         return (x, y);
     };
     let area = monitor.work_area();
-    let win = window
-        .outer_size()
-        .unwrap_or(tauri::PhysicalSize::new(780, 640));
+    let win = target_window_size(window, &monitor);
     let max_x = area.position.x + area.size.width as i32 - win.width as i32;
     let max_y = area.position.y + area.size.height as i32 - win.height as i32;
     (
@@ -704,9 +793,7 @@ fn center_in_monitor(window: &tauri::WebviewWindow, monitor: Option<tauri::Monit
         return;
     };
     let area = monitor.work_area();
-    let win = window
-        .outer_size()
-        .unwrap_or(tauri::PhysicalSize::new(780, 640));
+    let win = target_window_size(window, &monitor);
     let raw_x = area.position.x + (area.size.width as i32 - win.width as i32) / 2;
     let raw_y = area.position.y + (area.size.height as i32 - win.height as i32) / 2;
     let (x, y) = clamp_to_monitor(window, Some(monitor), raw_x, raw_y);
@@ -717,28 +804,28 @@ fn position_near_cursor(window: &tauri::WebviewWindow) {
     let Some(point) = cursor_pos() else {
         return;
     };
-    let raw_x = point.x;
-    let raw_y = point.y + 12;
     let monitor = window
         .monitor_from_point(point.x as f64, point.y as f64)
         .ok()
         .flatten()
         .or_else(|| active_monitor(window));
+    let scale = monitor.as_ref().map(|m| m.scale_factor()).unwrap_or(1.0);
+    let offset_y = (12.0 * scale).round() as i32;
+    let raw_x = point.x;
+    let raw_y = point.y + offset_y;
     let (x, y) = clamp_to_monitor(window, monitor, raw_x, raw_y);
     let _ = window.set_position(PhysicalPosition::new(x, y));
 }
 
 fn position_bottom_right(window: &tauri::WebviewWindow) {
-    const EDGE_MARGIN: i32 = 16;
     let Some(monitor) = active_monitor(window) else {
         return;
     };
     let area = monitor.work_area();
-    let win = window
-        .outer_size()
-        .unwrap_or(tauri::PhysicalSize::new(780, 640));
-    let raw_x = area.position.x + area.size.width as i32 - win.width as i32 - EDGE_MARGIN;
-    let raw_y = area.position.y + area.size.height as i32 - win.height as i32 - EDGE_MARGIN;
+    let win = target_window_size(window, &monitor);
+    let edge_margin = (16.0 * monitor.scale_factor()).round() as i32;
+    let raw_x = area.position.x + area.size.width as i32 - win.width as i32 - edge_margin;
+    let raw_y = area.position.y + area.size.height as i32 - win.height as i32 - edge_margin;
     let (x, y) = clamp_to_monitor(window, Some(monitor), raw_x, raw_y);
     let _ = window.set_position(PhysicalPosition::new(x, y));
 }
@@ -779,5 +866,32 @@ fn position_window(app: &AppHandle, window: &tauri::WebviewWindow) {
         "bottom-right" => position_bottom_right(window),
         "remember" => position_remembered(window, (last_x, last_y)),
         _ => position_near_cursor(window),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_shell_chrome_class, scale_window_size};
+
+    #[test]
+    fn shell_chrome_classes_are_ignored_as_paste_targets() {
+        assert!(is_shell_chrome_class("Shell_TrayWnd"));
+        assert!(is_shell_chrome_class("Shell_SecondaryTrayWnd"));
+        assert!(is_shell_chrome_class("NotifyIconOverflowWindow"));
+        assert!(is_shell_chrome_class("TopLevelWindowForOverflowXamlIsland"));
+        assert!(is_shell_chrome_class("Progman"));
+        assert!(is_shell_chrome_class("WorkerW"));
+        assert!(!is_shell_chrome_class("Notepad"));
+        assert!(!is_shell_chrome_class("Chrome_WidgetWin_1"));
+    }
+
+    #[test]
+    fn window_size_scales_across_mixed_dpi_monitors() {
+        let up = scale_window_size(780, 640, 1.0, 2.0);
+        assert_eq!((up.width, up.height), (1560, 1280));
+        let down = scale_window_size(1560, 1280, 2.0, 1.0);
+        assert_eq!((down.width, down.height), (780, 640));
+        let same = scale_window_size(780, 640, 1.5, 1.5);
+        assert_eq!((same.width, same.height), (780, 640));
     }
 }

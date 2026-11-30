@@ -56,7 +56,20 @@ fn owner_hwnd() -> Option<HWND> {
 pub fn is_own_clipboard_sequence() -> bool {
     let current = unsafe { GetClipboardSequenceNumber() };
     let own = LAST_OWN_SEQ.load(Ordering::SeqCst);
-    current != 0 && own != 0 && current == own
+    let matched = current != 0 && own != 0 && current == own;
+    if matched {
+        clear_self_markers();
+    }
+    matched
+}
+
+fn clear_self_markers() {
+    if let Ok(mut guard) = LAST_WRITE.lock() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = LAST_IMAGE.lock() {
+        *guard = None;
+    }
 }
 
 unsafe fn open_clipboard_retry(owner: Option<HWND>) -> bool {
@@ -453,7 +466,7 @@ unsafe fn exclude_format_present_locked() -> bool {
     }
     let history_fmt = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
     if history_fmt != 0 && IsClipboardFormatAvailable(history_fmt).is_ok() {
-        if let Some(bytes) = read_global(history_fmt) {
+        if let Some(bytes) = read_global(history_fmt, 64) {
             if can_include_in_history_flag_is_denied(&bytes) {
                 return true;
             }
@@ -481,11 +494,16 @@ enum ImageGrab {
     OwnedBitmap(HBITMAP),
 }
 
+const MAX_DIB_BYTES: usize = 260 * 1024 * 1024;
+
 unsafe fn grab_image() -> ImageGrab {
     let png_format = RegisterClipboardFormatW(w!("PNG"));
     if png_format != 0 && IsClipboardFormatAvailable(png_format).is_ok() {
-        if let Some(bytes) = read_global(png_format) {
-            if bytes.starts_with(b"\x89PNG") {
+        if let Some(bytes) = read_global(png_format, crate::images::MAX_PNG_BYTES) {
+            if let Some((w, h)) = crate::images::png_dimensions(&bytes) {
+                if i64::from(w) * i64::from(h) > MAX_PIXELS {
+                    return ImageGrab::Done(ClipboardRead::Ignored);
+                }
                 let hash = crate::images::hash(&bytes);
                 return ImageGrab::Done(ClipboardRead::Image(ImageData { png: bytes, hash }));
             }
@@ -495,7 +513,7 @@ unsafe fn grab_image() -> ImageGrab {
         if IsClipboardFormatAvailable(format).is_err() {
             continue;
         }
-        let Some(bytes) = read_global(format) else {
+        let Some(bytes) = read_global(format, MAX_DIB_BYTES) else {
             continue;
         };
         if let Some((width, height, bgra)) = decode_dib(&bytes) {
@@ -742,14 +760,14 @@ unsafe fn pixels_from_bitmap(bitmap: HBITMAP) -> Result<Option<(u32, u32, Vec<u8
     Ok(Some((width as u32, height as u32, pixels)))
 }
 
-unsafe fn read_global(format: u32) -> Option<Vec<u8>> {
+unsafe fn read_global(format: u32, max_bytes: usize) -> Option<Vec<u8>> {
     let handle = GetClipboardData(format).ok()?;
     if handle.is_invalid() {
         return None;
     }
     let global = HGLOBAL(handle.0);
     let size = windows::Win32::System::Memory::GlobalSize(global);
-    if size == 0 {
+    if size == 0 || size > max_bytes {
         return None;
     }
     let locked = GlobalLock(global);

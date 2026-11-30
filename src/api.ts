@@ -117,6 +117,10 @@ export function hidePanel(): Promise<void> {
   return invoke("hide_panel");
 }
 
+export function setGuideOpen(open: boolean): Promise<void> {
+  return invoke("set_guide_open", { open });
+}
+
 export function setImageViewer(open: boolean): Promise<void> {
   return invoke("set_image_viewer", { open });
 }

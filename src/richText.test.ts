@@ -106,3 +106,36 @@ test("python floor division // is not highlighted as a comment", () => {
   const notes = parts.filter((part) => part.tone === "note").map((part) => part.text);
   assert.deepEqual(notes, ["# floor"]);
 });
+
+test("css handles em/ex units and negative lengths without breaking custom properties", () => {
+  const css = ".box {\n  padding: 10em 2ex;\n  margin: -10px -.5rem;\n  --r-card: 14px;\n}";
+  const parts = paint(css, "css", "");
+  assert.equal(parts.map((part) => part.text).join(""), css);
+  assert.equal(parts.find((part) => part.text === "10em")?.tone, "num");
+  assert.equal(parts.find((part) => part.text === "2ex")?.tone, "num");
+  assert.equal(parts.find((part) => part.text === "-10px")?.tone, "num");
+  assert.equal(parts.find((part) => part.text === "-.5rem")?.tone, "num");
+  assert.equal(parts.find((part) => part.text === "--r-card")?.tone, "attr");
+
+  const js = "if (a) 1+else; const n = 1.5e-3;";
+  const jsParts = paint(js, "js", "");
+  assert.equal(jsParts.map((part) => part.text).join(""), js);
+  assert.equal(jsParts.find((part) => part.text === "else")?.tone, "kw");
+  assert.equal(jsParts.find((part) => part.text === "1.5e-3")?.tone, "num");
+});
+
+test("html attributes ending in backslash do not swallow following attributes", () => {
+  const html = '<input value="C:\\temp\\" name="x">';
+  const parts = paint(html, "html", "");
+  assert.equal(parts.map((part) => part.text).join(""), html);
+  assert.equal(parts.find((part) => part.text === '"C:\\temp\\"')?.tone, "str");
+  assert.equal(parts.find((part) => part.text === "name")?.tone, "attr");
+  assert.equal(parts.find((part) => part.text === '"x"')?.tone, "str");
+});
+
+test("unicode case-folding length expansion still highlights matches", () => {
+  const text = "İstanbul city";
+  const parts = paint(text, "plain", "İ".toLowerCase());
+  assert.equal(parts.map((part) => part.text).join(""), text);
+  assert.equal(parts.filter((part) => part.hit).map((part) => part.text).join(""), "İ");
+});

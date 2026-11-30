@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,21 @@ use crate::tray;
 const SUMMON_DEFAULT: &str = "Alt+V";
 const CAPTURE_DEFAULT: &str = "Alt+C";
 static SETTINGS_UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static SHORTCUTS_AVAILABLE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_shortcuts_available(ready: bool) {
+    SHORTCUTS_AVAILABLE.store(ready, Ordering::SeqCst);
+}
+
+pub(crate) fn shortcuts_available() -> bool {
+    SHORTCUTS_AVAILABLE.load(Ordering::SeqCst)
+}
+
+fn parse_hotkey(raw: &str) -> Result<Shortcut, String> {
+    prepare_shortcut(raw)
+        .parse::<Shortcut>()
+        .map_err(|_| format!("无法识别快捷键 {raw}"))
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
@@ -175,7 +191,9 @@ pub fn update(app: &AppHandle, patch: SettingsPatch) -> Result<Settings, String>
         let state = app.state::<std::sync::Mutex<AppState>>();
         let mut guard = state.lock().map_err(|_| "状态锁失败".to_string())?;
         guard.settings = next.clone();
-        guard.shortcut_capture = false;
+        if shortcuts_changed {
+            guard.shortcut_capture = false;
+        }
     }
     // 持久化与内存提交完成后即释放 SETTINGS_UPDATE，避免后续跨线程 UI 调用持锁。
     drop(_guard);
@@ -201,13 +219,17 @@ pub fn sync_launch(app: &AppHandle, enabled: bool) {
 }
 
 pub fn register_user_shortcuts(app: &AppHandle, settings: &Settings) -> Result<(), String> {
+    if !shortcuts_available() {
+        return Err("全局快捷键服务未初始化".into());
+    }
     let shortcuts = app.global_shortcut();
     for shortcut in [&settings.summon_shortcut, &settings.capture_shortcut] {
-        if shortcuts.is_registered(shortcut.as_str()) {
+        let parsed = parse_hotkey(shortcut)?;
+        if shortcuts.is_registered(parsed) {
             continue;
         }
         shortcuts
-            .register(shortcut.as_str())
+            .register(parsed)
             .map_err(|err| format!("{shortcut} 注册失败: {err}"))?;
     }
     Ok(())
@@ -265,6 +287,9 @@ pub fn on_global_shortcut(app: &AppHandle, shortcut: &Shortcut) {
             .unwrap_or(false);
         if capturing {
             abort_shortcut_capture(app);
+            return;
+        }
+        if panel::close_guide_if_open(app) {
             return;
         }
         if panel::close_viewer_if_open(app) {
@@ -479,7 +504,10 @@ fn normalize_ignored(names: Vec<String>) -> Vec<String> {
     let mut out = Vec::new();
     for name in names {
         let name = name.trim();
-        if name.is_empty() || name.chars().any(|ch| ch.is_control() || matches!(ch, '\\' | '/' | ':' | '*')) {
+        if name.is_empty()
+            || exe_key(name).is_empty()
+            || name.chars().any(|ch| ch.is_control() || matches!(ch, '\\' | '/' | ':' | '*'))
+        {
             continue;
         }
         let stored = if name.to_ascii_lowercase().ends_with(".exe") {
@@ -635,15 +663,21 @@ fn sync_shortcuts(
     next: &Settings,
     restore_previous: bool,
 ) -> Result<(), String> {
+    if !shortcuts_available() {
+        return Err("全局快捷键服务未初始化".into());
+    }
     let keep = [&next.summon_shortcut, &next.capture_shortcut];
     let shortcuts = app.global_shortcut();
     for old in [&previous.summon_shortcut, &previous.capture_shortcut] {
         if keep.contains(&old) {
             continue;
         }
-        if shortcuts.is_registered(old.as_str()) {
+        let Ok(parsed) = parse_hotkey(old) else {
+            continue;
+        };
+        if shortcuts.is_registered(parsed) {
             shortcuts
-                .unregister(old.as_str())
+                .unregister(parsed)
                 .map_err(|err| format!("无法取消 {old}: {err}"))?;
         }
     }
@@ -660,11 +694,17 @@ fn rollback_shortcuts(
     next: &Settings,
     restore_previous: bool,
 ) {
+    if !shortcuts_available() {
+        return;
+    }
     let shortcuts = app.global_shortcut();
     let prev = [&previous.summon_shortcut, &previous.capture_shortcut];
     for added in [&next.summon_shortcut, &next.capture_shortcut] {
-        if (!restore_previous || !prev.contains(&added)) && shortcuts.is_registered(added.as_str()) {
-            let _ = shortcuts.unregister(added.as_str());
+        let Ok(parsed) = parse_hotkey(added) else {
+            continue;
+        };
+        if (!restore_previous || !prev.contains(&added)) && shortcuts.is_registered(parsed) {
+            let _ = shortcuts.unregister(parsed);
         }
     }
     if restore_previous {
@@ -673,11 +713,17 @@ fn rollback_shortcuts(
 }
 
 fn unregister_user_shortcuts(app: &AppHandle, settings: &Settings) -> Result<(), String> {
+    if !shortcuts_available() {
+        return Ok(());
+    }
     let shortcuts = app.global_shortcut();
     for shortcut in [&settings.summon_shortcut, &settings.capture_shortcut] {
-        if shortcuts.is_registered(shortcut.as_str()) {
+        let Ok(parsed) = parse_hotkey(shortcut) else {
+            continue;
+        };
+        if shortcuts.is_registered(parsed) {
             shortcuts
-                .unregister(shortcut.as_str())
+                .unregister(parsed)
                 .map_err(|err| format!("无法取消 {shortcut}: {err}"))?;
         }
     }
@@ -769,14 +815,19 @@ fn settings_path() -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        autostart_command, autostart_value_names, is_ignored_app, merge, normalize_ignored, normalize_loaded, normalize_shortcut,
-        Settings, SettingsPatch,
+        autostart_command, autostart_value_names, is_ignored_app, merge, normalize_ignored,
+        normalize_loaded, normalize_shortcut, parse_hotkey, Settings, SettingsPatch,
     };
+    use tauri_plugin_global_shortcut::{Code, Modifiers};
 
     #[test]
     fn normalizes_modifier_order_and_case() {
         assert_eq!(normalize_shortcut("shift+alt+v", "zh-CN").unwrap(), "Alt+Shift+V");
         assert_eq!(normalize_shortcut("win+c", "zh-CN").unwrap(), "Win+C");
+        let parsed = parse_hotkey("Win+Shift+V").expect("Win 修饰键必须能转为可注册热键");
+        assert!(parsed.mods.contains(Modifiers::SUPER));
+        assert!(parsed.mods.contains(Modifiers::SHIFT));
+        assert_eq!(parsed.key, Code::KeyV);
     }
 
     #[test]
@@ -827,7 +878,14 @@ mod tests {
 
     #[test]
     fn ignored_apps_match_exe_names() {
-        let list = normalize_ignored(vec!["WeChat".into(), "wechat.exe".into(), "Code.EXE".into()]);
+        let list = normalize_ignored(vec![
+            "WeChat".into(),
+            "wechat.exe".into(),
+            "Code.EXE".into(),
+            ".exe".into(),
+            "  .EXE  ".into(),
+            r"C:\Program Files\App\a.exe".into(),
+        ]);
         assert_eq!(list, vec!["WeChat.exe".to_string(), "Code.EXE".to_string()]);
         assert!(is_ignored_app(&list, "wechat.exe"));
         assert!(is_ignored_app(&list, "CODE.exe"));

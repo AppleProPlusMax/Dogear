@@ -53,8 +53,8 @@ pub fn init(app: &AppHandle, limit: usize) -> LoadedHistory {
     let loaded = match load_and_prune(&mut conn, limit, true) {
         Ok(loaded) => loaded,
         Err(err) => {
-            eprintln!("读取历史数据库失败，从空列表开始: {err}");
-            LoadedHistory::default()
+            eprintln!("读取历史数据库失败，本次仅使用内存: {err}");
+            return LoadedHistory::default();
         }
     };
     let _ = DB.set(Mutex::new(conn));

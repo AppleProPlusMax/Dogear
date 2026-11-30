@@ -87,21 +87,21 @@ fn compact_code(content: &str, language: Option<&str>) -> String {
         Some("python") | Some("shell") | None => content.to_string(),
         Some("sql") => {
             if has_line_comment(content, "--", true, false) {
-                collapse_ws_preserving_lines(content, true, false)
+                collapse_ws_preserving_lines(content, "--", true, false)
             } else {
                 collapse_ws(content, false)
             }
         }
         Some("rust") => {
             if has_line_comment(content, "//", false, true) {
-                collapse_ws_preserving_lines(content, false, true)
+                collapse_ws_preserving_lines(content, "//", false, true)
             } else {
                 collapse_ws(content, true)
             }
         }
         Some("js" | "ts" | "c" | "cpp" | "go" | "java") => {
             if has_line_comment(content, "//", true, true) {
-                collapse_ws_preserving_lines(content, true, true)
+                collapse_ws_preserving_lines(content, "//", true, true)
             } else {
                 collapse_ws(content, true)
             }
@@ -155,9 +155,10 @@ fn has_line_comment(
     false
 }
 
-/// 保留换行的单遍压缩：跨行字符串/模板字面量内部原样保留，行外折叠连续水平空白。
+/// 保留换行的单遍压缩：跨行字符串/模板字面量与单行注释原样保留，行外折叠连续水平空白。
 fn collapse_ws_preserving_lines(
     text: &str,
+    comment_marker: &str,
     single_quote_strings: bool,
     backslash_escape: bool,
 ) -> String {
@@ -166,8 +167,24 @@ fn collapse_ws_preserving_lines(
     let mut at_line_start = true;
     let mut quote: Option<char> = None;
     let mut escaped = false;
+    let mut in_line_comment = false;
+    let marker_chars: Vec<char> = comment_marker.chars().collect();
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
+        if in_line_comment {
+            if ch == '\r' {
+                continue;
+            }
+            if ch == '\n' {
+                in_line_comment = false;
+                spaced = false;
+                out.push('\n');
+                at_line_start = true;
+                continue;
+            }
+            out.push(ch);
+            continue;
+        }
         if let Some(mark) = quote {
             out.push(ch);
             if escaped {
@@ -194,6 +211,19 @@ fn collapse_ws_preserving_lines(
             if !at_line_start {
                 out.push('\n');
                 at_line_start = true;
+            }
+            continue;
+        }
+        if marker_chars.len() == 2 && ch == marker_chars[0] && chars.peek() == Some(&marker_chars[1]) {
+            if spaced && !at_line_start {
+                out.push(' ');
+            }
+            spaced = false;
+            at_line_start = false;
+            in_line_comment = true;
+            out.push(ch);
+            if let Some(next) = chars.next() {
+                out.push(next);
             }
             continue;
         }
@@ -293,8 +323,95 @@ fn collapse_ws(text: &str, backslash_escape: bool) -> String {
     out
 }
 
+/// SQL 专用的空白折叠：保留字符串、块注释 `/* ... */` 以及 `-- ... \n` 行注释后的换行，避免注释吞掉后续子句。
+fn collapse_sql_ws(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut spaced = false;
+    let mut quote: Option<char> = None;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some(mark) = quote {
+            out.push(ch);
+            if ch == mark {
+                if mark == '\'' && chars.peek() == Some(&'\'') {
+                    if let Some(next) = chars.next() {
+                        out.push(next);
+                    }
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+        if ch == '-' && chars.peek() == Some(&'-') {
+            if spaced && !out.is_empty() && !out.ends_with('\n') {
+                out.push(' ');
+            }
+            spaced = false;
+            out.push(ch);
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+            for c in chars.by_ref() {
+                if c == '\r' {
+                    continue;
+                }
+                out.push(c);
+                if c == '\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if ch == '/' && chars.peek() == Some(&'*') {
+            if spaced && !out.is_empty() && !out.ends_with('\n') {
+                out.push(' ');
+            }
+            spaced = false;
+            out.push(ch);
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+            while let Some(c) = chars.next() {
+                out.push(c);
+                if c == '*' && chars.peek() == Some(&'/') {
+                    if let Some(end) = chars.next() {
+                        out.push(end);
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+        if ch == '\'' || ch == '"' || ch == '`' {
+            if spaced && !out.is_empty() && !out.ends_with('\n') {
+                out.push(' ');
+            }
+            spaced = false;
+            quote = Some(ch);
+            out.push(ch);
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !out.is_empty() && !out.ends_with('\n') {
+                spaced = true;
+            }
+            continue;
+        }
+        if spaced {
+            out.push(' ');
+            spaced = false;
+        }
+        out.push(ch);
+    }
+    while out.ends_with('\n') {
+        out.pop();
+    }
+    out
+}
+
 fn format_sql(text: &str) -> String {
-    let compact = collapse_ws(text, false);
+    let compact = collapse_sql_ws(text);
     const KEYWORDS: &[&str] = &[
         "LEFT OUTER JOIN",
         "RIGHT OUTER JOIN",
@@ -340,6 +457,33 @@ fn format_sql(text: &str) -> String {
             index += 1;
             continue;
         }
+        if ch == '-' && index + 1 < chars.len() && chars[index + 1] == '-' {
+            while index < chars.len() {
+                let c = chars[index];
+                out.push(c);
+                index += 1;
+                if c == '\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if ch == '/' && index + 1 < chars.len() && chars[index + 1] == '*' {
+            out.push('/');
+            out.push('*');
+            index += 2;
+            while index < chars.len() {
+                let c = chars[index];
+                out.push(c);
+                index += 1;
+                if c == '*' && index < chars.len() && chars[index] == '/' {
+                    out.push('/');
+                    index += 1;
+                    break;
+                }
+            }
+            continue;
+        }
         if ch == '\'' || ch == '"' || ch == '`' {
             quote = Some(ch);
             out.push(ch);
@@ -347,7 +491,10 @@ fn format_sql(text: &str) -> String {
             continue;
         }
         if let Some(keyword) = KEYWORDS.iter().copied().find(|keyword| starts_keyword(&chars, index, keyword)) {
-            if index > 0 && !out.ends_with('\n') {
+            while out.ends_with(' ') {
+                out.pop();
+            }
+            if !out.is_empty() && !out.ends_with('\n') {
                 out.push('\n');
             }
             let width = keyword.chars().count();
@@ -1154,5 +1301,25 @@ mod tests {
         let pretty_bs = present_code(sql_bs, Some("sql"), "pretty");
         assert!(pretty_bs.contains("\nFROM"));
         assert!(pretty_bs.contains("\nWHERE"));
+
+        // SQL 格式化遇到 -- 行注释与注释里的撇号时，不能把后续列或子句吞进注释
+        let sql_inline_comment = "SELECT id -- primary key\n, name FROM users WHERE active = 1";
+        let pretty_comment = present_code(sql_inline_comment, Some("sql"), "pretty");
+        assert!(pretty_comment.contains("-- primary key\n, name"));
+        assert!(pretty_comment.contains("\nFROM users"));
+
+        let sql_apostrophe = "-- user's active rows\nSELECT id FROM users WHERE active = 1";
+        let pretty_ap = present_code(sql_apostrophe, Some("sql"), "pretty");
+        assert!(pretty_ap.contains("-- user's active rows\nSELECT id"));
+        assert!(pretty_ap.contains("\nFROM users"));
+        assert!(pretty_ap.contains("\nWHERE active = 1"));
+
+        let compact_ap = present_code(sql_apostrophe, Some("sql"), "compact");
+        assert!(compact_ap.contains("-- user's active rows\nSELECT id FROM users"));
+
+        // 块注释里的关键字不应被强行换行
+        let sql_block = "SELECT /* FROM WHERE */ id FROM users";
+        let pretty_block = present_code(sql_block, Some("sql"), "pretty");
+        assert!(pretty_block.contains("/* FROM WHERE */"));
     }
 }

@@ -7,6 +7,7 @@ import { useI18n } from "../i18n";
 const settings = useSettingsStore();
 const { t } = useI18n();
 const index = ref(0);
+const sheetEl = ref<HTMLElement | null>(null);
 const nextBtn = ref<HTMLButtonElement | null>(null);
 
 const steps = computed(() => {
@@ -55,6 +56,22 @@ function onGuideKey(event: KeyboardEvent) {
     event.preventDefault();
     event.stopPropagation();
     skip();
+  } else if (event.key === "Tab") {
+    const sheet = sheetEl.value;
+    if (!sheet) return;
+    const focusables = Array.from(sheet.querySelectorAll<HTMLElement>("button:not([disabled])"));
+    if (focusables.length === 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const currentIndex = active ? focusables.indexOf(active) : -1;
+    const nextIndex =
+      currentIndex < 0
+        ? event.shiftKey
+          ? focusables.length - 1
+          : 0
+        : (currentIndex + (event.shiftKey ? -1 : 1) + focusables.length) % focusables.length;
+    focusables[nextIndex].focus();
   } else if (event.key === "ArrowRight") {
     event.preventDefault();
     next();
@@ -76,7 +93,7 @@ onUnmounted(() => {
 
 <template>
   <div class="scrim">
-    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="guide-title">
+    <div ref="sheetEl" class="sheet" role="dialog" aria-modal="true" aria-labelledby="guide-title">
       <p class="kicker">{{ index + 1 }} / {{ steps.length }}</p>
       <h2 id="guide-title">{{ step.title }}</h2>
       <p class="copy">{{ step.copy }}</p>

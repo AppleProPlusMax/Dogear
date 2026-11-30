@@ -119,8 +119,12 @@ html[data-theme="dark"][data-effect="solid"] {
 }
 
 @media (forced-colors: active) {
-  :root {
+  html:root,
+  html[data-theme],
+  html[data-effect],
+  html[data-theme][data-effect] {
     --panel: Canvas;
+    --panel-solid: Canvas;
     --text: CanvasText;
     --text-2: CanvasText;
     --text-3: CanvasText;

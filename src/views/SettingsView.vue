@@ -81,9 +81,25 @@ function normalizeExeKey(name: string) {
   return trimmed.endsWith(".exe") ? trimmed : `${trimmed}.exe`;
 }
 
+function extractProcessName(raw: string): string | null {
+  const trimmed = raw.trim().replace(/^["']+|["']+$/g, "");
+  if (!trimmed) return null;
+  const base = trimmed.split(/[\\/]/).pop()?.trim() ?? "";
+  if (!base || /[\u0000-\u001f:*?"<>|\\/]/.test(base)) return null;
+  const stem = base.toLowerCase().endsWith(".exe") ? base.slice(0, -4) : base;
+  if (!stem.trim()) return null;
+  return base;
+}
+
 async function addIgnore() {
-  const name = ignoreDraft.value.trim();
-  if (!name) return;
+  const raw = ignoreDraft.value.trim();
+  if (!raw) return;
+  const name = extractProcessName(raw);
+  if (!name) {
+    store.error = t("invalidAppName");
+    return;
+  }
+  store.error = "";
   const key = normalizeExeKey(name);
   if (store.settings.ignoredApps.some((item) => normalizeExeKey(item) === key)) {
     ignoreDraft.value = "";
@@ -176,14 +192,21 @@ function tokenFromCode(code: string) {
 }
 
 async function onCaptureKey(event: KeyboardEvent) {
-  if (!store.capturing || event.repeat) return;
+  if (!store.capturing) return;
   event.preventDefault();
   event.stopPropagation();
+  if (event.repeat) return;
   if (event.key === "Escape") {
     await store.cancelCapture();
     return;
   }
-  if (event.key === "Control" || event.key === "Alt" || event.key === "Shift" || event.key === "Meta") {
+  if (
+    event.key === "Control" ||
+    event.key === "Alt" ||
+    event.key === "AltGraph" ||
+    event.key === "Shift" ||
+    event.key === "Meta"
+  ) {
     return;
   }
   const key = tokenFromCode(event.code);
@@ -229,6 +252,15 @@ function openUpdateLink(url: string) {
   });
 }
 
+function openGuide() {
+  store.replayGuide();
+  emit("back");
+}
+
+function onWindowBlur() {
+  if (store.capturing) void store.cancelCapture();
+}
+
 function toggle(field: "launchAtLogin" | "pauseRecording" | "reduceTransparency" | "ocrAuto" | "autoHide" | "showSource") {
   void store.update({ [field]: !store.settings[field] }).catch(() => {});
 }
@@ -236,6 +268,7 @@ function toggle(field: "launchAtLogin" | "pauseRecording" | "reduceTransparency"
 onMounted(() => {
   store.error = "";
   window.addEventListener("keydown", onCaptureKey, true);
+  window.addEventListener("blur", onWindowBlur);
   if ("__TAURI_INTERNALS__" in window) {
     void getVersion()
       .then((value) => {
@@ -249,6 +282,7 @@ onMounted(() => {
 onUnmounted(() => {
   store.error = "";
   window.removeEventListener("keydown", onCaptureKey, true);
+  window.removeEventListener("blur", onWindowBlur);
   window.clearTimeout(clearTimer);
   if (store.capturing) void store.cancelCapture();
 });
@@ -346,7 +380,7 @@ onUnmounted(() => {
             <div class="label">{{ t("guide") }}</div>
             <p>{{ t("guideHint") }}</p>
           </div>
-          <button type="button" class="text" @click="store.replayGuide()">{{ t("guideAgain") }}</button>
+          <button type="button" class="text" @click="openGuide()">{{ t("guideAgain") }}</button>
         </div>
       </section>
 
@@ -598,6 +632,7 @@ onUnmounted(() => {
 .top h1 {
   margin: 0;
   flex: 1;
+  pointer-events: none;
   font-size: 20px;
   line-height: 28px;
   font-weight: 600;

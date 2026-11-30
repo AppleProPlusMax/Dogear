@@ -59,6 +59,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             panel::list_clips,
             panel::hide_panel,
+            panel::set_guide_open,
             panel::set_image_viewer,
             panel::set_settings_open,
             panel::set_search_nonempty,
@@ -155,15 +156,19 @@ pub fn run() {
                     }
                     // 失焦后记录新的外部前台窗口，保证常驻模式切回来时仍能自动粘贴到目标应用。
                     panel::capture_foreground(&state);
+                    let past_grace = state::now_ms() >= until;
                     if !auto_hide {
                         panel::release_escape(&blur_handle);
+                        if past_grace {
+                            settings::abort_shortcut_capture(&blur_handle);
+                        }
                         return;
                     }
-                    if state::now_ms() < until {
+                    if !past_grace {
                         panel::release_escape(&blur_handle);
                         return;
                     }
-                    let dragging = panel::drag_blur_active(&state)
+                    let dragging = (panel::drag_blur_active(&state) && panel::is_left_button_down())
                         || blur_handle
                             .get_webview_window("main")
                             .is_some_and(|window| panel::pointer_is_dragging(&window));
@@ -171,6 +176,10 @@ pub fn run() {
                         panel::refocus_after_drag(blur_handle.clone());
                         return;
                     }
+                    panel::hide(&blur_handle);
+                }
+                WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
                     panel::hide(&blur_handle);
                 }
                 WindowEvent::Resized(size) if size.width >= 8 && size.height >= 8 => {
@@ -214,6 +223,7 @@ fn register_shortcut(app: &tauri::AppHandle) -> tauri::Result<()> {
         reveal_window(app);
         return Ok(());
     }
+    settings::set_shortcuts_available(true);
     let configured = app
         .state::<Mutex<AppState>>()
         .lock()

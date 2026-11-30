@@ -134,6 +134,10 @@ fn recognize_clip(app: &AppHandle, id: i64) {
         status.ocr_lang.as_deref(),
     );
     drop(_mutation);
+    // 在发出 ocr-updated 之前先移出 PENDING_IDS，防止前端立刻点重试被误判为仍在队列中而永久卡住。
+    if let Ok(mut set) = pending_set().lock() {
+        set.remove(&id);
+    }
     let _ = app.emit("ocr-updated", status);
 }
 
@@ -164,7 +168,7 @@ pub fn recognize_png(path: &Path) -> Result<OcrReport, String> {
     if !already_latin && prefers_latin(&first) {
         if let Some((english, tag)) = engine_for(&["en-US", "en-GB", "en"]) {
             let second = recognize_bitmap(&english, &bitmap)?;
-            if latin_letters(&second) > latin_letters(&first) {
+            if should_use_latin_result(&first, &second) {
                 text = second;
                 language = tag;
             }
@@ -206,10 +210,17 @@ fn engine_for(tags: &[&str]) -> Option<(OcrEngine, String)> {
     None
 }
 
-/// 中文引擎碰到纯英文会硬认成汉字。拉丁字母已经占多数时，再拿英文引擎对一次。
+/// 中文引擎碰到纯英文会硬认成汉字。仅当拉丁字母明显占绝对多数时，再拿英文引擎对一次。
 fn prefers_latin(text: &str) -> bool {
     let latin = latin_letters(text);
-    latin >= 8 && latin * 2 >= cjk_letters(text)
+    latin >= 8 && latin > cjk_letters(text) * 2
+}
+
+fn should_use_latin_result(first: &str, second: &str) -> bool {
+    let first_latin = latin_letters(first);
+    let first_cjk = cjk_letters(first);
+    let second_latin = latin_letters(second);
+    second_latin > first_latin && second_latin >= first_latin + first_cjk
 }
 
 fn latin_letters(text: &str) -> usize {
@@ -444,7 +455,8 @@ fn scaled_size(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
     } else {
         (cap / long).min(2.5)
     };
-    if (scale - 1.0).abs() < 0.1 {
+    // 只有未超限时才跳过微小放大；超出引擎上限（如 2.8K/Surface 截屏）必须缩小到 cap 以内。
+    if long <= cap && (scale - 1.0).abs() < 0.1 {
         return (width, height);
     }
     let target_w = ((width as f64) * scale).round().clamp(1.0, cap) as u32;
@@ -503,12 +515,28 @@ mod tests {
         assert_eq!(scaled_size(400, 200, 2600), (1000, 500));
         assert_eq!(scaled_size(4000, 2000, 2600).0, 2600);
         assert_eq!(scaled_size(2400, 1200, 2600), (2400, 1200));
+        // 2.8K / Surface Pro 截屏（2601..=2888）必须缩小到 max_edge 以内，不能被 0.1 容差跳过。
+        let (w_28k, h_28k) = scaled_size(2880, 1800, 2600);
+        assert_eq!(w_28k, 2600);
+        assert!(h_28k <= 2600);
+        let (w_surface, _) = scaled_size(2736, 1824, 2600);
+        assert_eq!(w_surface, 2600);
     }
 
     #[test]
     fn english_text_asks_for_the_latin_engine() {
         assert!(prefers_latin("Dogear OCR check 2026"));
         assert!(!prefers_latin("折角剪切板测试"));
+        // 中文占多数的中英混排不得切到英文引擎，避免丢失汉字。
+        assert!(!prefers_latin("配置项 settings.json 保存失败，请检查权限后重试"));
+        assert!(!super::should_use_latin_result(
+            "配置 settings.json 保存失败",
+            "settings.json"
+        ));
+        assert!(super::should_use_latin_result(
+            "Dogear OCR 彳 check 2026",
+            "Dogear OCR I check 2026"
+        ));
         assert_eq!(cjk_letters("汉字"), 2);
     }
 

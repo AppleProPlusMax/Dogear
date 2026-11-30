@@ -1,10 +1,11 @@
 import { listen } from "@tauri-apps/api/event";
 import { defineStore } from "pinia";
-import { ref } from "vue";
+import { ref, watch } from "vue";
 import {
   beginShortcutCapture,
   endShortcutCapture,
   getSettings,
+  setGuideOpen,
   updateSettings,
   type AppLocale,
   type Settings,
@@ -51,6 +52,13 @@ export const useSettingsStore = defineStore("settings", () => {
   const guideOpen = ref(false);
   let loaded = false;
   let listening = false;
+  let captureSession = 0;
+  let committingCapture = false;
+
+  watch(guideOpen, (open) => {
+    if (!("__TAURI_INTERNALS__" in window)) return;
+    void setGuideOpen(open).catch(() => {});
+  });
 
   async function load() {
     if (!loaded) {
@@ -74,7 +82,9 @@ export const useSettingsStore = defineStore("settings", () => {
             applyLocale(event.payload.language);
           }),
           listen("shortcut-capture-cancel", () => {
+            captureSession += 1;
             capturing.value = null;
+            error.value = "";
           }),
         ]);
       } catch (err) {
@@ -112,28 +122,42 @@ export const useSettingsStore = defineStore("settings", () => {
   }
 
   async function startCapture(field: ShortcutField) {
+    if (committingCapture) return;
+    const session = ++captureSession;
     error.value = "";
     capturing.value = field;
     try {
       await beginShortcutCapture();
+      if (session !== captureSession) return;
     } catch (err) {
-      capturing.value = null;
-      error.value = message(err);
+      if (session === captureSession) {
+        capturing.value = null;
+        error.value = message(err);
+      }
     }
   }
 
   async function commitCapture(shortcut: string) {
     const field = capturing.value;
-    if (!field) return;
+    if (!field || committingCapture) return;
+    const session = captureSession;
+    committingCapture = true;
     const patch: SettingsPatch = field === "summon"
       ? { summonShortcut: shortcut }
       : { captureShortcut: shortcut };
-    await update(patch);
-    capturing.value = null;
-    await endShortcutCapture();
+    try {
+      await update(patch);
+      if (session === captureSession) {
+        capturing.value = null;
+        await endShortcutCapture();
+      }
+    } finally {
+      committingCapture = false;
+    }
   }
 
   async function cancelCapture() {
+    captureSession += 1;
     capturing.value = null;
     error.value = "";
     if (!("__TAURI_INTERNALS__" in window)) return;

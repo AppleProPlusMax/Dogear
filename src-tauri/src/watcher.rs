@@ -5,10 +5,12 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::DataExchange::AddClipboardFormatListener;
+use windows::Win32::System::DataExchange::{
+    AddClipboardFormatListener, RemoveClipboardFormatListener,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, RegisterClassW,
     TranslateMessage, HWND_MESSAGE, MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE,
     WNDCLASSW,
 };
@@ -73,18 +75,42 @@ fn flush_loop(app: AppHandle, rx: Receiver<ClipStep>) {
     }
 }
 
-/// 发出去之前再读一次当前记录。识别可能在这几十毫秒里已经做完，不能把刚入库时的「正在识别」发出去。
-fn publish(app: &AppHandle, mut steps: Vec<ClipStep>) {
-    if let Some(state) = app.try_state::<Mutex<AppState>>() {
+/// 发出去之前再读一次当前记录。识别可能在这几十毫秒里已经做完，不能把刚入库时的「正在识别」发出去；
+/// 若某条记录在 50ms 批处理窗口内已被删除或清空，必须过滤掉，避免在界面里复活为幽灵记录。
+fn publish(app: &AppHandle, steps: Vec<ClipStep>) {
+    let (live_steps, orphan_removed) = if let Some(state) = app.try_state::<Mutex<AppState>>() {
         if let Ok(guard) = state.lock() {
-            for step in &mut steps {
-                if let Some(current) = guard.clips.iter().find(|clip| clip.id == step.clip.id) {
-                    step.clip = current.clone();
+            reconcile_steps(steps, &guard.clips)
+        } else {
+            (steps, Vec::new())
+        }
+    } else {
+        (steps, Vec::new())
+    };
+    if !orphan_removed.is_empty() {
+        crate::panel::notify_pruned(app, orphan_removed);
+    }
+    if !live_steps.is_empty() {
+        let _ = app.emit("clips-changed", &ClipsChanged { steps: live_steps });
+    }
+}
+
+fn reconcile_steps(steps: Vec<ClipStep>, current_clips: &[Clip]) -> (Vec<ClipStep>, Vec<i64>) {
+    let mut live_steps = Vec::with_capacity(steps.len());
+    let mut orphan_removed = Vec::new();
+    for mut step in steps {
+        if let Some(current) = current_clips.iter().find(|clip| clip.id == step.clip.id) {
+            step.clip = current.clone();
+            live_steps.push(step);
+        } else {
+            for id in step.removed_ids {
+                if !current_clips.iter().any(|clip| clip.id == id) && !orphan_removed.contains(&id) {
+                    orphan_removed.push(id);
                 }
             }
         }
     }
-    let _ = app.emit("clips-changed", &ClipsChanged { steps });
+    (live_steps, orphan_removed)
 }
 
 fn notify(step: ClipStep) {
@@ -119,8 +145,23 @@ unsafe fn listen_loop() -> Result<(), String> {
         None,
     )
     .map_err(|err| err.to_string())?;
+    struct ListenerGuard(HWND);
+    impl Drop for ListenerGuard {
+        fn drop(&mut self) {
+            clipboard::set_owner_hwnd(0);
+            unsafe {
+                let _ = RemoveClipboardFormatListener(self.0);
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+
+    if let Err(err) = AddClipboardFormatListener(hwnd) {
+        let _ = DestroyWindow(hwnd);
+        return Err(err.to_string());
+    }
+    let _guard = ListenerGuard(hwnd);
     clipboard::set_owner_hwnd(hwnd.0 as isize);
-    AddClipboardFormatListener(hwnd).map_err(|err| err.to_string())?;
 
     let mut message = MSG::default();
     while GetMessageW(&mut message, None, 0, 0).0 > 0 {
@@ -144,10 +185,18 @@ fn on_clipboard(app: &AppHandle) {
     if clipboard::is_own_clipboard_sequence() || recording_paused(app) {
         return;
     }
+    // 在读取和慢速 PNG 编码之前先采来源进程，避免期间切换窗口导致忽略名单失效或归属错位。
+    let source = clipboard::source_exe();
+    if source.as_deref().is_some_and(|name| source_ignored(app, name)) {
+        return;
+    }
     match clipboard::read() {
-        ClipboardRead::Text(text) => record_text(app, text, clipboard::source_exe()),
+        ClipboardRead::Text(text) => record_text(app, text, source),
         ClipboardRead::Image(image) => {
-            record_image(app, &image.png, &image.hash, clipboard::source_exe())
+            if clipboard::is_self_image(&image.hash) {
+                return;
+            }
+            record_image(app, &image.png, &image.hash, source);
         }
         ClipboardRead::Ignored => {
             eprintln!("已跳过一条剪切板内容（敏感标记或超出长度上限），未记录正文");
@@ -157,9 +206,6 @@ fn on_clipboard(app: &AppHandle) {
 }
 
 pub(crate) fn record_image(app: &AppHandle, png: &[u8], hash: &str, source: Option<String>) {
-    if clipboard::is_self_image(hash) {
-        return;
-    }
     if source.as_deref().is_some_and(|name| source_ignored(app, name)) {
         return;
     }
@@ -168,38 +214,36 @@ pub(crate) fn record_image(app: &AppHandle, png: &[u8], hash: &str, source: Opti
     };
     let now = state::now_ms();
 
-    // 同一张图再复制一次：挪到最前，识别结果直接复用。
-    {
-        let _mutation = crate::storage::lock_mutation();
-        let touched = {
-            let Ok(mut guard) = state.lock() else {
-                return;
-            };
-            touch_existing_image(&mut guard, hash, now, source.as_deref())
-        };
-        if let Some(updated) = touched {
-            let file_ok = updated
-                .file_path
-                .as_deref()
-                .is_some_and(|p| std::path::Path::new(p).is_file());
-            let thumb_ok = updated
-                .thumb_path
-                .as_deref()
-                .is_some_and(|p| std::path::Path::new(p).is_file());
-            if !file_ok || !thumb_ok {
-                if let Err(err) = crate::images::save(app, png, hash) {
-                    eprintln!("补写缺失的剪切板图片失败: {err}");
-                }
-            }
-            crate::storage::touch_clip(updated.id, now, updated.source_app.as_deref());
-            drop(_mutation);
-            eprintln!("剪切板图片已存在，挪到最前");
-            notify(ClipStep {
-                clip: updated,
-                removed_ids: Vec::new(),
-            });
+    // 整个图片保存、状态更新、落库与淘汰删除在 MUTATION 内串行化，防止并发删除误删刚落盘的图片。
+    let _mutation = crate::storage::lock_mutation();
+    let touched = {
+        let Ok(mut guard) = state.lock() else {
             return;
+        };
+        touch_existing_image(&mut guard, hash, now, source.as_deref())
+    };
+    if let Some(updated) = touched {
+        let file_ok = updated
+            .file_path
+            .as_deref()
+            .is_some_and(|p| std::path::Path::new(p).is_file());
+        let thumb_ok = updated
+            .thumb_path
+            .as_deref()
+            .is_some_and(|p| std::path::Path::new(p).is_file());
+        if !file_ok || !thumb_ok {
+            if let Err(err) = crate::images::save(app, png, hash) {
+                eprintln!("补写缺失的剪切板图片失败: {err}");
+            }
         }
+        crate::storage::touch_clip(updated.id, now, updated.source_app.as_deref());
+        drop(_mutation);
+        eprintln!("剪切板图片已存在，挪到最前");
+        notify(ClipStep {
+            clip: updated,
+            removed_ids: Vec::new(),
+        });
+        return;
     }
 
     let saved = match crate::images::save(app, png, hash) {
@@ -210,22 +254,9 @@ pub(crate) fn record_image(app: &AppHandle, png: &[u8], hash: &str, source: Opti
         }
     };
 
-    let _mutation = crate::storage::lock_mutation();
     let Ok(mut guard) = state.lock() else {
         return;
     };
-    // 落盘期间另一条线程（如截图与监听并发）可能已写入同 hash，再查一次避免重复插入。
-    if let Some(updated) = touch_existing_image(&mut guard, hash, now, source.as_deref()) {
-        drop(guard);
-        crate::storage::touch_clip(updated.id, now, updated.source_app.as_deref());
-        drop(_mutation);
-        eprintln!("剪切板图片已存在，挪到最前");
-        notify(ClipStep {
-            clip: updated,
-            removed_ids: Vec::new(),
-        });
-        return;
-    }
     let id = guard.next_id;
     let ocr_auto = guard.settings.ocr_auto;
     guard.next_id += 1;
@@ -256,8 +287,8 @@ pub(crate) fn record_image(app: &AppHandle, png: &[u8], hash: &str, source: Opti
     eprintln!("已记录剪切板图片，{}×{}", saved.width, saved.height);
     if let Some(clip) = clip {
         crate::storage::save_step(&clip, &removed_ids);
-        drop(_mutation);
         crate::images::remove_hashes(app, &evicted_hashes);
+        drop(_mutation);
         notify(ClipStep { clip, removed_ids });
     }
     if ocr_auto {
@@ -309,8 +340,8 @@ fn record_text(app: &AppHandle, text: String, source: Option<String>) {
     let kind = step.clip.kind.clone();
     drop(guard);
     crate::storage::save_step(&step.clip, &step.removed_ids);
-    drop(_mutation);
     crate::images::remove_hashes(app, &evicted_hashes);
+    drop(_mutation);
     eprintln!("已记录剪切板文本，长度 {chars} 字，类型 {kind}");
     notify(step);
 }
@@ -429,8 +460,8 @@ pub(crate) fn apply_history_limit(app: &AppHandle) {
         return;
     }
     crate::storage::delete_saved(&removed_ids);
-    drop(_mutation);
     crate::images::remove_hashes(app, &hashes);
+    drop(_mutation);
     crate::panel::notify_pruned(app, removed_ids);
 }
 
@@ -546,5 +577,28 @@ mod tests {
         assert!(ids.contains(&newest));
         assert!(ids.contains(&third));
         assert!(guard.clips.iter().any(|clip| clip.id == kept && clip.pinned));
+    }
+
+    #[test]
+    fn reconcile_steps_drops_deleted_clips_and_keeps_evicted_ids() {
+        let alive = Clip::text(2, "alive".into(), 20, "text".into(), None);
+        let mut updated_alive = alive.clone();
+        updated_alive.ocr_status = "done".into();
+        let deleted = Clip::text(3, "deleted".into(), 30, "text".into(), None);
+        let steps = vec![
+            super::ClipStep {
+                clip: alive,
+                removed_ids: vec![],
+            },
+            super::ClipStep {
+                clip: deleted,
+                removed_ids: vec![1],
+            },
+        ];
+        let (live, orphan_removed) = super::reconcile_steps(steps, &[updated_alive]);
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].clip.id, 2);
+        assert_eq!(live[0].clip.ocr_status, "done");
+        assert_eq!(orphan_removed, vec![1]);
     }
 }

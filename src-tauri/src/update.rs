@@ -38,9 +38,9 @@ pub struct UpdateInfo {
 struct GithubRelease {
     tag_name: String,
     #[serde(default)]
-    html_url: String,
+    html_url: Option<String>,
     #[serde(default)]
-    body: String,
+    body: Option<String>,
     #[serde(default)]
     assets: Vec<GithubAsset>,
 }
@@ -89,14 +89,15 @@ pub async fn check_update(app: AppHandle) -> Result<UpdateInfo, String> {
 #[tauri::command]
 pub async fn open_release_url(app: AppHandle, url: String) -> Result<(), String> {
     let lang = current_language(&app);
-    if !is_allowed_release_url(&url) {
+    let trimmed = url.trim().to_string();
+    if !is_allowed_release_url(&trimmed) {
         return Err(say(
             &lang,
             "只能打开 Dogear 官方发布页链接",
             "Only official Dogear release links can be opened",
         ));
     }
-    tauri::async_runtime::spawn_blocking(move || crate::paste::open_in_browser(&url))
+    tauri::async_runtime::spawn_blocking(move || crate::paste::open_in_browser(&trimmed))
         .await
         .map_err(|_| say(&lang, "打开页面被中断", "Opening release page was interrupted"))?
 }
@@ -277,13 +278,14 @@ fn parse_release(current: &str, body: &[u8], lang: &str) -> Result<UpdateInfo, S
         ));
     }
     let has_update = is_newer(current_clean, latest_clean);
-    let release_url = if is_allowed_release_url(&release.html_url) {
-        release.html_url
+    let html_url = release.html_url.unwrap_or_default();
+    let release_url = if is_allowed_release_url(&html_url) {
+        html_url.trim().to_string()
     } else {
         RELEASES_PAGE_URL.to_string()
     };
     let download_url = pick_download_url(&release.assets);
-    let notes = trim_notes(&release.body);
+    let notes = trim_notes(release.body.as_deref().unwrap_or(""));
     Ok(UpdateInfo {
         current_version: current_clean.to_string(),
         latest_version: latest_clean.to_string(),
@@ -366,10 +368,30 @@ fn is_newer(current: &str, latest: &str) -> bool {
 
 fn is_allowed_release_url(url: &str) -> bool {
     let trimmed = url.trim();
-    trimmed == ALLOWED_URL_PREFIX
-        || trimmed
-            .strip_prefix(ALLOWED_URL_PREFIX)
-            .is_some_and(|rest| rest.starts_with('/'))
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '\\' | '?' | '#'))
+    {
+        return false;
+    }
+    if trimmed == ALLOWED_URL_PREFIX {
+        return true;
+    }
+    let Some(rest) = trimmed.strip_prefix(ALLOWED_URL_PREFIX) else {
+        return false;
+    };
+    let Some(tail) = rest.strip_prefix('/') else {
+        return false;
+    };
+    if tail.is_empty() {
+        return true;
+    }
+    let lower = tail.to_ascii_lowercase();
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+        return false;
+    }
+    tail.split('/')
+        .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
 }
 
 #[cfg(test)]
@@ -430,6 +452,17 @@ mod tests {
         assert!(!safe.has_update);
         assert_eq!(safe.release_url, RELEASES_PAGE_URL);
         assert_eq!(safe.download_url, None);
+
+        let null_body = br#"{
+            "tag_name": "v0.2.1",
+            "html_url": null,
+            "body": null,
+            "assets": []
+        }"#;
+        let parsed_null = parse_release("0.1.9", null_body, "zh-CN").unwrap();
+        assert!(parsed_null.has_update);
+        assert_eq!(parsed_null.notes, "");
+        assert_eq!(parsed_null.release_url, RELEASES_PAGE_URL);
     }
 
     #[test]
@@ -440,8 +473,20 @@ mod tests {
         assert!(is_allowed_release_url(
             "https://github.com/AppleProPlusMax/Dogear/releases/tag/v0.1.9"
         ));
+        assert!(is_allowed_release_url(
+            "https://github.com/AppleProPlusMax/Dogear/releases/download/v0.1.9/Dogear_0.1.9_x64_zh-CN.msi"
+        ));
         assert!(!is_allowed_release_url(
             "https://github.com/AppleProPlusMax/Dogear/releases.evil.com/x"
+        ));
+        assert!(!is_allowed_release_url(
+            "https://github.com/AppleProPlusMax/Dogear/releases/../../../attacker/repo/releases/download/v1/evil.msi"
+        ));
+        assert!(!is_allowed_release_url(
+            "https://github.com/AppleProPlusMax/Dogear/releases/%2e%2e/evil"
+        ));
+        assert!(!is_allowed_release_url(
+            "https://github.com/AppleProPlusMax/Dogear/releases/..\\evil"
         ));
         assert!(!is_allowed_release_url("http://github.com/AppleProPlusMax/Dogear/releases"));
         assert!(!is_allowed_release_url("file:///C:/Windows/System32/calc.exe"));
