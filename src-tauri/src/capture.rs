@@ -17,29 +17,27 @@ use windows::Win32::Graphics::Gdi::{
     GetDIBits, InvalidateRect, ReleaseDC, SelectClipRgn, SelectObject, SetBkColor, SetBkMode,
     SetTextColor, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY,
     CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER,
-    DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DT_VCENTER, DT_WORDBREAK, FF_SWISS, FW_NORMAL,
-    FW_SEMIBOLD, HBRUSH, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY,
-    TRANSPARENT,
+    DT_EDITCONTROL, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DT_VCENTER, DT_WORDBREAK,
+    FF_SWISS, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS,
+    PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_ESCAPE, VK_PROCESSKEY,
-    VK_RETURN, VK_SHIFT,
+    GetAsyncKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_ESCAPE, VK_RETURN,
+    VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, LoadCursorW, MoveWindow, PeekMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow,
-    SetWindowLongPtrW, ShowWindow, TranslateMessage, CS_DBLCLKS, GWLP_USERDATA, GWLP_WNDPROC,
-    IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
-    IDC_SIZEWE, MSG, PM_NOREMOVE, PM_REMOVE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, LoadCursorW,
+    MoveWindow, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
+    SetCursor, SetWindowLongPtrW, ShowWindow, TranslateMessage, CS_DBLCLKS, GWLP_USERDATA,
+    GWLP_WNDPROC, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
+    IDC_SIZENWSE, IDC_SIZEWE, MSG, PM_NOREMOVE, PM_REMOVE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOW, WM_APP, WM_CANCELMODE,
-    WM_CAPTURECHANGED, WM_CHAR, WM_COMMAND, WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_IME_ENDCOMPOSITION,
-    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SETFONT, WNDCLASSW, WNDPROC,
-    WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND,
+    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SETFONT, WNDCLASSW,
+    WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 use crate::capture_draw::{
@@ -50,6 +48,7 @@ use crate::capture_draw::{
 use crate::clipboard;
 use crate::images;
 use crate::panel;
+use crate::paste;
 use crate::watcher;
 
 const WM_APP_TEXT_CANCEL: u32 = WM_APP + 1;
@@ -58,7 +57,6 @@ const WM_APP_TEXT_COMMIT: u32 = WM_APP + 2;
 const EN_CHANGE_CODE: u32 = 0x0300;
 const ES_MULTILINE_STYLE: u32 = 0x0004;
 const ES_AUTOVSCROLL_STYLE: u32 = 0x0040;
-const ES_AUTOHSCROLL_STYLE: u32 = 0x0080;
 const ES_WANTRETURN_STYLE: u32 = 0x1000;
 
 static BUSY: AtomicBool = AtomicBool::new(false);
@@ -187,8 +185,9 @@ struct Overlay {
     dim_pixels: Vec<u32>,
     back_dc: HDC,
     back_buf: RefCell<BackBuffer>,
-    // 缓存尺寸徽章字体句柄 `(font_px, HFONT)`，避免拖拽每帧重复 CreateFontW/DeleteObject。
+    // 缓存尺寸徽章与悬停提示字体句柄 `(font_px, HFONT)`，避免高频拖拽/悬停每帧重复 CreateFontW/DeleteObject。
     badge_font: Cell<(i32, isize)>,
+    tooltip_font: Cell<(i32, isize)>,
     // 以下 4 个原子/Cell 字段供 WM_CTLCOLOREDIT 和子类 EDIT 直接读取，绝不触发 RefCell 重入借用。
     edit_hwnd: Cell<isize>,
     edit_prev_proc: Cell<isize>,
@@ -287,30 +286,35 @@ fn prepare(app: &AppHandle) -> Option<CapturePlan> {
 }
 
 fn restore_panel(app: &AppHandle, plan: &CapturePlan) {
+    // 先释放 capture_active 再唤回面板，避免 panel::open 的截图期守卫拦截本次恢复。
+    if let Some(state) = app.try_state::<std::sync::Mutex<crate::state::AppState>>() {
+        if let Ok(mut guard) = state.lock() {
+            guard.capture_active = false;
+            if plan.on_screen {
+                // 截图层关掉时还会再送一次失焦，留出时间，避免弹出层刚回来又被收起。
+                guard.ignore_blur_until = crate::state::now_ms() + 800;
+            }
+        }
+    }
     match after_capture(plan.on_screen, plan.auto_hide) {
         AfterCapture::StayHidden => {}
         AfterCapture::Summon => panel::open(app),
         AfterCapture::RevealInPlace => panel::reveal_in_place(app),
-    }
-    let Some(state) = app.try_state::<std::sync::Mutex<crate::state::AppState>>() else {
-        return;
-    };
-    let Ok(mut guard) = state.lock() else {
-        return;
-    };
-    guard.capture_active = false;
-    if plan.on_screen {
-        // 截图层关掉时还会再送一次失焦，留出时间，避免弹出层刚回来又被收起。
-        guard.ignore_blur_until = crate::state::now_ms() + 800;
     }
 }
 
 fn encode_and_store(app: &AppHandle, captured: &CapturedImage) -> Result<(), String> {
     let png = images::encode(captured.width, captured.height, &captured.bgra)?;
     let hash = images::hash(&png);
-    // 先入库再写入剪切板。写入时打上自己的标记，监听器就不会把同一张图再记一遍。
+    // 先入库再写入剪切板；直接传入已有 BGRA 避免把刚编好的 PNG 再完整解码一次。
     watcher::record_image(app, &png, &hash, None);
-    if let Err(err) = clipboard::write_image(&png, &hash) {
+    if let Err(err) = clipboard::write_image_with_bgra(
+        &png,
+        captured.width,
+        captured.height,
+        &captured.bgra,
+        &hash,
+    ) {
         eprintln!("截图已保存，但没能放进剪切板: {err}");
     }
     Ok(())
@@ -402,6 +406,7 @@ unsafe fn select_and_edit(
             len: total_pixels,
         }),
         badge_font: Cell::new((0, 0)),
+        tooltip_font: Cell::new((0, 0)),
         edit_hwnd: Cell::new(0),
         edit_prev_proc: Cell::new(0),
         edit_text_colorref: Cell::new(0),
@@ -674,9 +679,11 @@ impl Overlay {
     }
 
     unsafe fn release_cached_fonts(&self) {
-        let (_, raw) = self.badge_font.replace((0, 0));
-        if raw != 0 {
-            let _ = DeleteObject(HGDIOBJ(raw as *mut core::ffi::c_void));
+        for cell in [&self.badge_font, &self.tooltip_font] {
+            let (_, raw) = cell.replace((0, 0));
+            if raw != 0 {
+                let _ = DeleteObject(HGDIOBJ(raw as *mut core::ffi::c_void));
+            }
         }
     }
 
@@ -757,6 +764,9 @@ impl Overlay {
         }
         if touched_outside {
             let scale = self.current_scale(sel);
+            let show_handles = st.tool == Tool::Select
+                && st.text_box.is_none()
+                && matches!(st.active_op, ActiveOp::None);
             self.with_back_buf(|buf| {
                 capture_draw::draw_selection_chrome(
                     buf,
@@ -764,7 +774,7 @@ impl Overlay {
                     self.height,
                     sel,
                     scale,
-                    false,
+                    show_handles,
                 );
             });
         }
@@ -818,8 +828,24 @@ impl Overlay {
                     );
                 });
             }
-            ActiveOp::Drawing(Annotation::Mosaic { .. }) => {
-                // 马赛克已在 stamp 前按整块选区对齐还原过对应工具栏区域，这里避免按子矩形裁剪破坏网格对齐。
+            ActiveOp::Drawing(Annotation::Mosaic {
+                points,
+                radius,
+                block,
+            }) => {
+                self.with_back_buf(|buf| {
+                    capture_draw::restore_mosaic_rect(
+                        buf,
+                        &st.committed_sel,
+                        self.width,
+                        self.height,
+                        sel,
+                        inside,
+                        points,
+                        *radius,
+                        *block,
+                    );
+                });
             }
             ActiveOp::Drawing(live) => {
                 self.restore_sel_subrect(sel, inside, &st.committed_sel);
@@ -905,6 +931,31 @@ impl Overlay {
         };
         self.copy_rect_from_base(sel);
         self.render_annotations_into_back(sel, &st.canvas.items);
+        let mut snap = std::mem::take(&mut st.committed_sel);
+        self.copy_sel_to_vec(sel, &mut snap);
+        st.committed_sel = snap;
+    }
+
+    /// 增量提交最新一条标注到 `committed_sel`，避免松手提交时每笔都 O(N) 重绘所有历史标注。
+    fn commit_last_annotation(&self) {
+        let Ok(mut st) = self.state.try_borrow_mut() else {
+            return;
+        };
+        let Some(sel) = st.selection else {
+            st.committed_sel.clear();
+            return;
+        };
+        let expected_len = (sel.w as usize) * (sel.h as usize);
+        if st.committed_sel.len() != expected_len {
+            drop(st);
+            self.rebuild_committed();
+            return;
+        }
+        let Some(last) = st.canvas.items.last() else {
+            return;
+        };
+        self.copy_vec_to_sel(sel, &st.committed_sel);
+        self.render_annotations_into_back(sel, std::slice::from_ref(last));
         let mut snap = std::mem::take(&mut st.committed_sel);
         self.copy_sel_to_vec(sel, &mut snap);
         st.committed_sel = snap;
@@ -1065,9 +1116,8 @@ impl Overlay {
                 .map(|sel| {
                     let scale = self.current_scale(sel);
                     let border = (2.0 * scale).round().max(2.0) as i32;
-                    let layout = capture_draw::compute_toolbar(
+                    let badge = capture_draw::compute_size_badge(
                         sel,
-                        Tool::Select,
                         &self.monitors,
                         self.width,
                         self.height,
@@ -1075,9 +1125,9 @@ impl Overlay {
                     let frame = SelectFrameState {
                         sel,
                         border_outer: sel.expand(border + 1, self.width, self.height),
-                        badge_dirty: layout.size_badge.expand(2, self.width, self.height),
+                        badge_dirty: badge.expand(2, self.width, self.height),
                     };
-                    (frame, layout.size_badge, scale)
+                    (frame, badge, scale)
                 });
             let prev = st.prev_select;
             let mut strips = Vec::with_capacity(16);
@@ -1291,7 +1341,7 @@ impl Overlay {
         }
     }
 
-    /// 马赛克增量绘制热路径：只更新新增笔刷触及的网格块，并避开全屏叠加工具栏像素。
+    /// 马赛克增量绘制热路径：直接从干净的 `committed_sel` 采样网格均色，绝不把叠加工具栏混进马赛克。
     fn render_live_mosaic_segments(&self, hwnd: HWND, seg_pts: &[(i32, i32)]) {
         if seg_pts.len() < 2 {
             return;
@@ -1307,48 +1357,12 @@ impl Overlay {
                 return;
             };
 
-            let mut min_x = i32::MAX;
-            let mut max_x = i32::MIN;
-            let mut min_y = i32::MAX;
-            let mut max_y = i32::MIN;
-            for &(x, y) in seg_pts {
-                min_x = min_x.min(x);
-                max_x = max_x.max(x);
-                min_y = min_y.min(y);
-                max_y = max_y.max(y);
-            }
-            let pad = radius.max(block) + block + 2;
-            let seg_box = RectI::new(
-                min_x - pad,
-                min_y - pad,
-                (max_x - min_x) + pad * 2 + 1,
-                (max_y - min_y) + pad * 2 + 1,
-            );
-            if let Some(ref layout) = st.toolbar {
-                let bar_pad = (4.0 * layout.scale).ceil() as i32 + 2;
-                let main_exp = layout.main_bar.expand(bar_pad, self.width, self.height);
-                let sub_exp = layout
-                    .sub_bar
-                    .map(|r| r.expand(bar_pad, self.width, self.height));
-                let badge_exp = layout.size_badge.expand(3, self.width, self.height);
-                let hits_bars = seg_box.intersect(main_exp).is_some()
-                    || sub_exp.is_some_and(|sub| seg_box.intersect(sub).is_some());
-                if hits_bars {
-                    self.restore_sel_subrect(sel, main_exp, &st.committed_sel);
-                    if let Some(sub) = sub_exp {
-                        self.restore_sel_subrect(sel, sub, &st.committed_sel);
-                    }
-                }
-                if seg_box.intersect(badge_exp).is_some() {
-                    self.restore_sel_subrect(sel, badge_exp, &st.committed_sel);
-                }
-            }
-
             let mut acc_dirty: Option<RectI> = None;
             self.with_back_buf(|buf| {
                 for pair in seg_pts.windows(2) {
                     if let Some(d) = capture_draw::stamp_mosaic_segment(
                         buf,
+                        &st.committed_sel,
                         self.width,
                         self.height,
                         sel,
@@ -1362,6 +1376,81 @@ impl Overlay {
                 }
             });
             acc_dirty.map(|d| self.redraw_overlapping_toolbar_parts(&st, sel, d))
+        };
+        if let Some(r) = dirty {
+            Self::present_rect(hwnd, Some(r));
+        }
+    }
+
+    /// 悬停按钮切换局部刷新：仅重绘工具栏与旧/新 Tooltip 脏区，避免每次悬停切换都拷贝整块 4K 画面。
+    fn render_hover_fast(&self, hwnd: HWND) {
+        let fallback_full = self
+            .state
+            .try_borrow()
+            .is_ok_and(|st| st.text_box.is_some() || st.toolbar.is_none());
+        if fallback_full {
+            self.render_full(hwnd);
+            return;
+        }
+        let dirty = {
+            let Ok(mut st) = self.state.try_borrow_mut() else {
+                return;
+            };
+            let Some(sel) = st.selection else {
+                return;
+            };
+            let Some(layout) = st.toolbar.clone() else {
+                return;
+            };
+            let bar_pad = (4.0 * layout.scale).ceil() as i32 + 2;
+            let main_exp = layout.main_bar.expand(bar_pad, self.width, self.height);
+            let sub_exp = layout
+                .sub_bar
+                .map(|r| r.expand(bar_pad, self.width, self.height));
+            let old_tip = st.prev_adjust.and_then(|adj| adj.tooltip);
+
+            let mut dirty = main_exp;
+            if let Some(tip) = old_tip {
+                self.restore_toolbar_bg(&st, sel, tip);
+                dirty = dirty.union(tip);
+            }
+            self.restore_toolbar_bg(&st, sel, main_exp);
+            if let Some(sub) = sub_exp {
+                self.restore_toolbar_bg(&st, sel, sub);
+                dirty = dirty.union(sub);
+            }
+            self.with_back_buf(|buf| {
+                capture_draw::draw_toolbar_bars(
+                    buf,
+                    self.width,
+                    self.height,
+                    &layout,
+                    st.tool,
+                    st.color_idx,
+                    st.size_idx,
+                    st.canvas.can_undo(),
+                    st.canvas.can_redo(),
+                    st.hovered,
+                );
+            });
+            // 若旧 Tooltip 曾盖到尺寸徽章，顺手补画尺寸徽章避免缺角。
+            let badge_exp = layout.size_badge.expand(3, self.width, self.height);
+            if old_tip.is_some_and(|tip| tip.intersect(badge_exp).is_some()) {
+                self.restore_toolbar_bg(&st, sel, badge_exp);
+                self.draw_size_badge(layout.size_badge, sel, layout.scale);
+                dirty = dirty.union(badge_exp);
+            }
+            let new_tip = unsafe {
+                st.hovered
+                    .and_then(|action| self.draw_hover_tooltip(&layout, action, sel))
+            };
+            if let Some(tip) = new_tip {
+                dirty = dirty.union(tip);
+            }
+            if let Some(ref mut adj) = st.prev_adjust {
+                adj.tooltip = new_tip;
+            }
+            Some(dirty)
         };
         if let Some(r) = dirty {
             Self::present_rect(hwnd, Some(r));
@@ -1421,7 +1510,18 @@ impl Overlay {
         let label = capture_draw::button_tooltip(action, self.is_en);
         let s = layout.scale;
         let font_px = (12.0 * s).round().max(11.0) as i32;
-        let font = create_ui_font(font_px, false)?;
+        let (cached_px, cached_raw) = self.tooltip_font.get();
+        let font = if cached_px == font_px && cached_raw != 0 {
+            HFONT(cached_raw as *mut core::ffi::c_void)
+        } else {
+            if cached_raw != 0 {
+                let _ = DeleteObject(HGDIOBJ(cached_raw as *mut core::ffi::c_void));
+                self.tooltip_font.set((0, 0));
+            }
+            let new_font = create_ui_font(font_px, false)?;
+            self.tooltip_font.set((font_px, new_font.0 as isize));
+            new_font
+        };
         let old = SelectObject(self.back_dc, HGDIOBJ(font.0));
         let mut wide = to_wide(label);
         let mut measure = RECT::default();
@@ -1444,20 +1544,51 @@ impl Overlay {
         let gap = (6.0 * s).round() as i32;
         let tip_y = if in_sub {
             let sub = layout.sub_bar.unwrap();
-            let below = sub.bottom() + gap;
-            if below + tip_h <= mon.bottom() - margin {
-                below
+            let sub_above_main = sub.bottom() <= layout.main_bar.y;
+            if sub_above_main {
+                let above_sub = sub.y - gap - tip_h;
+                if above_sub >= mon.y + margin {
+                    above_sub
+                } else {
+                    (layout.main_bar.bottom() + gap)
+                        .min((mon.bottom() - margin - tip_h).max(mon.y + margin))
+                }
             } else {
-                (sub.y - gap - tip_h).max(mon.y + margin)
+                let below = sub.bottom() + gap;
+                if below + tip_h <= mon.bottom() - margin {
+                    below
+                } else {
+                    (layout.main_bar.y - gap - tip_h).max(mon.y + margin)
+                }
             }
         } else {
             let above = layout.main_bar.y - gap - tip_h;
-            if above >= mon.y + margin
-                && !layout.sub_bar.is_some_and(|sub| sub.contains(cx, above + tip_h / 2))
-            {
+            let above_hits_sub = layout.sub_bar.is_some_and(|sub| {
+                RectI::new(tip_x, above, tip_w, tip_h)
+                    .intersect(sub)
+                    .is_some()
+            });
+            if above >= mon.y + margin && !above_hits_sub {
                 above
             } else {
-                (layout.main_bar.bottom() + gap).min((mon.bottom() - margin - tip_h).max(mon.y + margin))
+                let below = layout.main_bar.bottom() + gap;
+                let below_hits_sub = layout.sub_bar.is_some_and(|sub| {
+                    RectI::new(tip_x, below, tip_w, tip_h)
+                        .intersect(sub)
+                        .is_some()
+                });
+                if below + tip_h <= mon.bottom() - margin && !below_hits_sub {
+                    below
+                } else if let Some(sub) = layout.sub_bar {
+                    if sub.bottom() <= layout.main_bar.y {
+                        (sub.y - gap - tip_h).max(mon.y + margin)
+                    } else {
+                        (sub.bottom() + gap)
+                            .min((mon.bottom() - margin - tip_h).max(mon.y + margin))
+                    }
+                } else {
+                    below.min((mon.bottom() - margin - tip_h).max(mon.y + margin))
+                }
             }
         };
         let tip_rect = RectI::new(tip_x, tip_y, tip_w, tip_h);
@@ -1501,7 +1632,6 @@ impl Overlay {
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
         SelectObject(self.back_dc, old);
-        let _ = DeleteObject(HGDIOBJ(font.0));
         let _ = GdiFlush();
         Some(tip_rect.expand(2, self.width, self.height))
     }
@@ -1520,15 +1650,8 @@ impl Overlay {
         };
         let scale = self.current_scale(sel);
         let font_px = (FONT_PRESETS[size_idx] as f32 * scale).round().max(14.0) as i32;
-        let min_w = (120.0 * scale).round() as i32;
-        let min_h = (font_px as f32 * 1.45).round() as i32;
-        let pad = (4.0 * scale).round() as i32;
-        let x = click_x.clamp(sel.x + pad, (sel.right() - min_w.min(sel.w)).max(sel.x));
-        let y = click_y.clamp(sel.y + pad, (sel.bottom() - min_h.min(sel.h)).max(sel.y));
-        let max_w = (sel.right() - x - pad).max(40).min(sel.w.max(40));
-        let max_h = (sel.bottom() - y - pad).max(min_h).min(sel.h.max(min_h));
-        let init_w = min_w.min(max_w);
-        let init_h = min_h.min(max_h);
+        let (x, y, init_w, init_h, max_w, max_h) =
+            clamp_text_box_rect(sel, click_x, click_y, font_px, scale);
 
         // 白字配深色输入底，其余颜色配浅色输入底，输入时始终清晰可见。
         let is_light_text = color[0] > 210 && color[1] > 210 && color[2] > 210;
@@ -1542,12 +1665,12 @@ impl Overlay {
             };
             let bg_brush = CreateSolidBrush(COLORREF(bg_colorref));
             let instance = GetModuleHandleW(None).unwrap_or_default();
+            // 不设 ES_AUTOHSCROLL，让 Win32 多行 EDIT 在输入期就按宽度自动换行，与提交时 DT_WORDBREAK 保持一致。
             let style = windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
                 WS_CHILD.0
                     | WS_VISIBLE.0
                     | ES_MULTILINE_STYLE
                     | ES_AUTOVSCROLL_STYLE
-                    | ES_AUTOHSCROLL_STYLE
                     | ES_WANTRETURN_STYLE,
             );
             let Ok(edit_hwnd) = CreateWindowExW(
@@ -1656,19 +1779,19 @@ impl Overlay {
                     font_px: tb.font_px,
                 });
             }
-            self.rebuild_committed();
+            self.commit_last_annotation();
         }
         true
     }
 
-    /// 根据输入内容动态撑开文字输入框尺寸。
-    fn resize_text_box_to_content(&self, parent: HWND) {
+    /// 根据输入内容动态撑开文字输入框尺寸；若实际移动或缩放了窗口并已触发刷新则返回 `true`。
+    fn resize_text_box_to_content(&self, parent: HWND) -> bool {
         let resize_info = {
             let Ok(mut st) = self.state.try_borrow_mut() else {
-                return;
+                return false;
             };
             let Some(ref mut tb) = st.text_box else {
-                return;
+                return false;
             };
             let text = unsafe { read_window_text(tb.hwnd) };
             let sample = if text.is_empty() { "W" } else { text.as_str() };
@@ -1685,7 +1808,7 @@ impl Overlay {
                     self.back_dc,
                     &mut wide,
                     &mut rc,
-                    DT_CALCRECT | DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX,
+                    DT_CALCRECT | DT_LEFT | DT_TOP | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX,
                 );
                 SelectObject(self.back_dc, old);
                 (rc.right - rc.left, rc.bottom - rc.top)
@@ -1696,7 +1819,7 @@ impl Overlay {
             let extra_line = if text.ends_with('\n') { tb.font_px } else { 0 };
             let new_h = (measured_h + extra_line + 12).clamp(min_h.min(tb.max_h), tb.max_h);
             if new_w == tb.w && new_h == tb.h {
-                return;
+                return false;
             }
             tb.w = new_w;
             tb.h = new_h;
@@ -1713,23 +1836,23 @@ impl Overlay {
             );
         }
         self.render_full(parent);
+        true
     }
 
-    /// 切换文字颜色或字号时，实时同步到打开中的文本框。
-    fn sync_open_text_box_style(&self, parent: HWND) {
+    /// 切换文字颜色或字号时，实时同步到打开中的文本框（含字号变化时重算可用高度边界）。
+    fn sync_open_text_box_style(&self, parent: HWND) -> bool {
+        let mut moved_box = None;
         let updated = {
             let Ok(mut st) = self.state.try_borrow_mut() else {
-                return;
+                return false;
             };
             let color = PALETTE[st.color_idx];
             let size_idx = st.size_idx;
             let sel = st.selection;
             let Some(ref mut tb) = st.text_box else {
-                return;
+                return false;
             };
-            let scale = sel
-                .map(|s| self.current_scale(s))
-                .unwrap_or(1.0);
+            let scale = sel.map(|s| self.current_scale(s)).unwrap_or(1.0);
             let font_px = (FONT_PRESETS[size_idx] as f32 * scale).round().max(14.0) as i32;
             let is_light_text = color[0] > 210 && color[1] > 210 && color[2] > 210;
             let bg_rgb = if is_light_text { [28u8, 30, 38] } else { [250u8, 250, 252] };
@@ -1753,6 +1876,17 @@ impl Overlay {
                         let old_font = tb.font;
                         tb.font = new_font;
                         tb.font_px = font_px;
+                        if let Some(s_rect) = sel {
+                            let (nx, ny, _, _, nmax_w, nmax_h) =
+                                clamp_text_box_rect(s_rect, tb.x, tb.y, font_px, scale);
+                            if nx != tb.x || ny != tb.y {
+                                tb.x = nx;
+                                tb.y = ny;
+                                moved_box = Some((tb.hwnd, tb.x, tb.y, tb.w, tb.h));
+                            }
+                            tb.max_w = nmax_w;
+                            tb.max_h = nmax_h;
+                        }
                         SendMessageW(
                             tb.hwnd,
                             WM_SETFONT,
@@ -1767,17 +1901,33 @@ impl Overlay {
             true
         };
         if updated {
-            self.resize_text_box_to_content(parent);
+            let resized = self.resize_text_box_to_content(parent);
+            if !resized {
+                if let Some((h, x, y, w, bh)) = moved_box {
+                    unsafe {
+                        let _ = MoveWindow(h, x, y, w, bh, true);
+                    }
+                }
+            }
             let raw_edit = self.edit_hwnd.get();
             if raw_edit != 0 {
                 unsafe {
                     let _ = SetFocus(Some(HWND(raw_edit as *mut core::ffi::c_void)));
                 }
             }
+            return resized;
         }
+        false
     }
 
     fn undo(&self, hwnd: HWND) {
+        if self
+            .state
+            .try_borrow()
+            .is_ok_and(|st| !matches!(st.active_op, ActiveOp::None))
+        {
+            return;
+        }
         if self.destroy_text_box(false) {
             unsafe {
                 let _ = SetFocus(Some(hwnd));
@@ -1797,6 +1947,18 @@ impl Overlay {
     }
 
     fn redo(&self, hwnd: HWND) {
+        if self
+            .state
+            .try_borrow()
+            .is_ok_and(|st| !matches!(st.active_op, ActiveOp::None))
+        {
+            return;
+        }
+        if self.destroy_text_box(false) {
+            unsafe {
+                let _ = SetFocus(Some(hwnd));
+            }
+        }
         let changed = self
             .state
             .try_borrow_mut()
@@ -1859,15 +2021,17 @@ impl Overlay {
                 if let Ok(mut st) = self.state.try_borrow_mut() {
                     st.size_idx = idx.min(STROKE_PRESETS.len() - 1);
                 }
-                self.sync_open_text_box_style(hwnd);
-                self.render_full(hwnd);
+                if !self.sync_open_text_box_style(hwnd) {
+                    self.render_full(hwnd);
+                }
             }
             ToolbarAction::Color(idx) => {
                 if let Ok(mut st) = self.state.try_borrow_mut() {
                     st.color_idx = idx.min(PALETTE.len() - 1);
                 }
-                self.sync_open_text_box_style(hwnd);
-                self.render_full(hwnd);
+                if !self.sync_open_text_box_style(hwnd) {
+                    self.render_full(hwnd);
+                }
             }
             ToolbarAction::Undo => self.undo(hwnd),
             ToolbarAction::Redo => self.redo(hwnd),
@@ -1941,25 +2105,22 @@ unsafe extern "system" fn edit_subclass_proc(
         overlay.ime_composing.set(true);
     } else if msg == WM_IME_ENDCOMPOSITION {
         overlay.ime_composing.set(false);
-    } else if msg == WM_KEYDOWN {
-        if wparam.0 == VK_PROCESSKEY.0 as usize {
-            overlay.ime_composing.set(true);
-        } else if !overlay.ime_composing.get() {
-            if wparam.0 == VK_ESCAPE.0 as usize {
+    } else if msg == WM_KEYDOWN && !overlay.ime_composing.get() {
+        // 不在 VK_PROCESSKEY 上置位 ime_composing：中文输入法按 Shift 切中英或输标点时
+        // 会发 VK_PROCESSKEY 但不会配对 WM_IME_ENDCOMPOSITION，否则会永久锁死 Enter/Esc。
+        if wparam.0 == VK_ESCAPE.0 as usize {
+            if let Ok(parent) = windows::Win32::UI::WindowsAndMessaging::GetParent(hwnd) {
+                let _ = PostMessageW(Some(parent), WM_APP_TEXT_CANCEL, WPARAM(0), LPARAM(0));
+            }
+            return LRESULT(0);
+        }
+        if wparam.0 == VK_RETURN.0 as usize {
+            let shift_down = GetAsyncKeyState(VK_SHIFT.0 as i32) < 0;
+            if !shift_down {
                 if let Ok(parent) = windows::Win32::UI::WindowsAndMessaging::GetParent(hwnd) {
-                    let _ = PostMessageW(Some(parent), WM_APP_TEXT_CANCEL, WPARAM(0), LPARAM(0));
+                    let _ = PostMessageW(Some(parent), WM_APP_TEXT_COMMIT, WPARAM(0), LPARAM(0));
                 }
                 return LRESULT(0);
-            }
-            if wparam.0 == VK_RETURN.0 as usize {
-                let shift_down = GetAsyncKeyState(VK_SHIFT.0 as i32) < 0;
-                if !shift_down {
-                    if let Ok(parent) = windows::Win32::UI::WindowsAndMessaging::GetParent(hwnd) {
-                        let _ =
-                            PostMessageW(Some(parent), WM_APP_TEXT_COMMIT, WPARAM(0), LPARAM(0));
-                    }
-                    return LRESULT(0);
-                }
             }
         }
     } else if msg == WM_CHAR && !overlay.ime_composing.get() {
@@ -1990,6 +2151,14 @@ unsafe extern "system" fn wnd_proc(
     let overlay = &*raw;
 
     match msg {
+        WM_CLOSE => {
+            overlay.cancel();
+            return LRESULT(0);
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            return LRESULT(0);
+        }
         WM_ERASEBKGND => return LRESULT(1),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -2185,14 +2354,15 @@ unsafe extern "system" fn wnd_proc(
                 let had_text_box = overlay.destroy_text_box(true);
                 if had_text_box {
                     let _ = SetFocus(Some(hwnd));
-                    overlay.render_full(hwnd);
-                    // 如果仍处于文字工具且点在选区内，紧接着在新位置再开一个文本框；否则只提交。
+                    // 如果仍处于文字工具且点在选区内，紧接着在新位置再开一个文本框（open_text_box 内会刷新）；否则只提交并刷新一次。
                     let reopen_text = overlay.state.try_borrow().is_ok_and(|st| {
                         st.tool == Tool::Text
                             && st.selection.is_some_and(|sel| sel.contains(px, py))
                     });
                     if reopen_text {
                         overlay.open_text_box(hwnd, px, py);
+                    } else {
+                        overlay.render_full(hwnd);
                     }
                     return LRESULT(0);
                 }
@@ -2352,7 +2522,7 @@ unsafe extern "system" fn wnd_proc(
                 LiveSmoothStroke(usize),
                 LiveMosaic(Vec<(i32, i32)>),
                 LiveShape,
-                FullRender,
+                HoverFast,
             }
             let action = if let Ok(mut st) = overlay.state.try_borrow_mut() {
                 match st.phase {
@@ -2465,7 +2635,7 @@ unsafe extern "system" fn wnd_proc(
                             let new_hover = st.toolbar.as_ref().and_then(|tb| tb.hit(last_x, last_y));
                             if new_hover != st.hovered {
                                 st.hovered = new_hover;
-                                MoveAction::FullRender
+                                MoveAction::HoverFast
                             } else {
                                 MoveAction::None
                             }
@@ -2487,7 +2657,7 @@ unsafe extern "system" fn wnd_proc(
                     overlay.render_live_mosaic_segments(hwnd, &seg_pts);
                 }
                 MoveAction::LiveShape => overlay.render_live_shape_fast(hwnd),
-                MoveAction::FullRender => overlay.render_full(hwnd),
+                MoveAction::HoverFast => overlay.render_hover_fast(hwnd),
                 MoveAction::None => {}
             }
             overlay.update_cursor(last_x, last_y);
@@ -2498,6 +2668,7 @@ unsafe extern "system" fn wnd_proc(
             enum UpAction {
                 None,
                 RebuildAndRender,
+                CommitLastAndRender,
                 FullRender,
             }
             let up_action = if let Ok(mut st) = overlay.state.try_borrow_mut() {
@@ -2520,7 +2691,13 @@ unsafe extern "system" fn wnd_proc(
                         st.prev_live_dirty = None;
                         st.live_stroke_mask.clear();
                         match op {
-                            ActiveOp::Adjusting { .. } => UpAction::RebuildAndRender,
+                            ActiveOp::Adjusting { orig, .. } => {
+                                if st.selection == Some(orig) {
+                                    UpAction::None
+                                } else {
+                                    UpAction::RebuildAndRender
+                                }
+                            }
                             ActiveOp::Drawing(mut ann) => {
                                 if let Some(sel) = st.selection {
                                     let cx = px.clamp(sel.x, (sel.right() - 1).max(sel.x));
@@ -2555,8 +2732,10 @@ unsafe extern "system" fn wnd_proc(
                                 };
                                 if keep {
                                     st.canvas.push(ann);
+                                    UpAction::CommitLastAndRender
+                                } else {
+                                    UpAction::FullRender
                                 }
-                                UpAction::RebuildAndRender
                             }
                             ActiveOp::None => UpAction::None,
                         }
@@ -2571,6 +2750,10 @@ unsafe extern "system" fn wnd_proc(
             match up_action {
                 UpAction::RebuildAndRender => {
                     overlay.rebuild_committed();
+                    overlay.render_full(hwnd);
+                }
+                UpAction::CommitLastAndRender => {
+                    overlay.commit_last_annotation();
                     overlay.render_full(hwnd);
                 }
                 UpAction::FullRender => overlay.render_full(hwnd),
@@ -2665,6 +2848,34 @@ unsafe fn create_ui_font(pixel_height: i32, semibold: bool) -> Option<HFONT> {
     }
 }
 
+/// 安全计算子输入框位置与最大尺寸，保证极窄/极矮选区（甚至 8×8 最小选区）绝不触发 `Ord::clamp` panic。
+fn clamp_text_box_rect(
+    sel: RectI,
+    click_x: i32,
+    click_y: i32,
+    font_px: i32,
+    scale: f32,
+) -> (i32, i32, i32, i32, i32, i32) {
+    let min_w = (120.0 * scale).round() as i32;
+    let min_h = (font_px as f32 * 1.45).round() as i32;
+    let pad = (4.0 * scale).round() as i32;
+    let pad_x = pad.min((sel.w - 1).max(0) / 2);
+    let pad_y = pad.min((sel.h - 1).max(0) / 2);
+    let min_x = sel.x + pad_x;
+    let max_x = (sel.right() - min_w.min(sel.w)).max(min_x);
+    let min_y = sel.y + pad_y;
+    let max_y = (sel.bottom() - min_h.min(sel.h)).max(min_y);
+    let x = click_x.clamp(min_x, max_x);
+    let y = click_y.clamp(min_y, max_y);
+    let avail_w = (sel.right() - x - pad_x).max(16);
+    let avail_h = (sel.bottom() - y - pad_y).max(16);
+    let max_w = avail_w.min(sel.w.max(16));
+    let max_h = avail_h.max(min_h.min(sel.h.max(16))).min(sel.h.max(16));
+    let init_w = min_w.min(max_w);
+    let init_h = min_h.min(max_h);
+    (x, y, init_w, init_h, max_w, max_h)
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_gdi_text(
     dc: HDC,
@@ -2691,14 +2902,14 @@ unsafe fn draw_gdi_text(
     let mut rc = RECT {
         left: x,
         top: y,
-        right: (x + max_w.max(40)).min(clip.right()),
+        right: (x + max_w.max(16)).min(clip.right()),
         bottom: clip.bottom(),
     };
     DrawTextW(
         dc,
         &mut wide,
         &mut rc,
-        DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX,
+        DT_LEFT | DT_TOP | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX,
     );
     SelectObject(dc, old_font);
     let _ = SelectClipRgn(dc, None);
@@ -2709,24 +2920,7 @@ unsafe fn draw_gdi_text(
 
 fn take_foreground(hwnd: HWND) {
     unsafe {
-        let foreground = GetForegroundWindow();
-        let their_thread = GetWindowThreadProcessId(foreground, None);
-        let our_thread = GetCurrentThreadId();
-        if their_thread != 0 && their_thread != our_thread {
-            let _ = windows::Win32::System::Threading::AttachThreadInput(
-                their_thread,
-                our_thread,
-                true,
-            );
-            let _ = SetForegroundWindow(hwnd);
-            let _ = windows::Win32::System::Threading::AttachThreadInput(
-                their_thread,
-                our_thread,
-                false,
-            );
-        } else {
-            let _ = SetForegroundWindow(hwnd);
-        }
+        paste::focus_window(hwnd);
     }
 }
 
@@ -2812,7 +3006,8 @@ unsafe fn capture_virtual_screen(
 
 #[cfg(test)]
 mod tests {
-    use super::{after_capture, AfterCapture};
+    use super::{after_capture, clamp_text_box_rect, AfterCapture};
+    use crate::capture_draw::RectI;
 
     #[test]
     fn blur_hide_only_changes_how_an_open_panel_returns() {
@@ -2820,5 +3015,24 @@ mod tests {
         assert_eq!(after_capture(true, false), AfterCapture::RevealInPlace);
         assert_eq!(after_capture(false, true), AfterCapture::StayHidden);
         assert_eq!(after_capture(false, false), AfterCapture::StayHidden);
+    }
+
+    #[test]
+    fn clamp_text_box_rect_never_panics_on_tiny_selections_or_high_dpi() {
+        let cases = [
+            (RectI::new(100, 100, 8, 8), 104, 104, 24, 1.0),
+            (RectI::new(100, 100, 20, 15), 110, 105, 42, 2.5),
+            (RectI::new(0, 0, 50, 300), 48, 290, 28, 2.0),
+            (RectI::new(10, 10, 400, 20), 395, 18, 24, 1.5),
+            (RectI::new(50, 50, 500, 400), 120, 120, 20, 1.0),
+        ];
+        for (sel, cx, cy, font_px, scale) in cases {
+            let (x, y, init_w, init_h, max_w, max_h) =
+                clamp_text_box_rect(sel, cx, cy, font_px, scale);
+            assert!(x >= sel.x && x < sel.right());
+            assert!(y >= sel.y && y < sel.bottom());
+            assert!(init_w >= 1 && init_w <= max_w);
+            assert!(init_h >= 1 && init_h <= max_h);
+        }
     }
 }

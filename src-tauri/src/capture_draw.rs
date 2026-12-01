@@ -608,21 +608,42 @@ pub fn compute_toolbar(
         bar
     });
 
-    // 选区尺寸标签
+    // 选区尺寸标签：用完整矩形相交避让主工具栏和次级条，避免尺寸文字盖住按钮图标
     let badge_w = s(86.0);
     let badge_h = s(24.0);
-    let badge_above_y = sel.y - s(6.0) - badge_h;
-    let badge_y = if badge_above_y >= mon_top
-        && !main_bar.contains(sel.x + badge_w / 2, badge_above_y + badge_h / 2)
-    {
-        badge_above_y
-    } else {
-        (sel.y + s(6.0)).min((mon_bottom - badge_h).max(mon_top))
-    };
     let badge_x = sel
         .x
         .clamp(mon_left, (mon_right - badge_w).max(mon_left));
-    let size_badge = RectI::new(badge_x, badge_y, badge_w, badge_h);
+    let bars_bounds = sub_bar.map_or(main_bar, |sub| main_bar.union(sub));
+    let overlaps_bars = |r: RectI| {
+        r.intersect(main_bar).is_some()
+            || sub_bar.is_some_and(|sub| r.intersect(sub).is_some())
+    };
+    let in_mon = |r: RectI| {
+        r.x >= mon_left && r.y >= mon_top && r.right() <= mon_right && r.bottom() <= mon_bottom
+    };
+    let candidates = [
+        // 1. 选区左上外侧（首选）
+        RectI::new(badge_x, sel.y - s(6.0) - badge_h, badge_w, badge_h),
+        // 2. 选区左上内侧
+        RectI::new(badge_x, sel.y + s(6.0), badge_w, badge_h),
+        // 3. 选区左侧/右侧（极矮贴顶选区）
+        RectI::new(sel.right() + s(8.0), sel.y, badge_w, badge_h),
+        RectI::new(sel.x - s(8.0) - badge_w, sel.y, badge_w, badge_h),
+        // 4. 工具栏组下方或上方
+        RectI::new(badge_x, bars_bounds.bottom() + s(6.0), badge_w, badge_h),
+        RectI::new(badge_x, bars_bounds.y - s(6.0) - badge_h, badge_w, badge_h),
+        // 5. 工具栏组右侧或左侧
+        RectI::new(bars_bounds.right() + s(6.0), bars_bounds.y, badge_w, badge_h),
+        RectI::new(bars_bounds.x - s(6.0) - badge_w, bars_bounds.y, badge_w, badge_h),
+    ];
+    let size_badge = candidates
+        .into_iter()
+        .find(|&cand| in_mon(cand) && !overlaps_bars(cand))
+        .unwrap_or_else(|| {
+            let fallback_y = (sel.y + s(6.0)).clamp(mon_top, (mon_bottom - badge_h).max(mon_top));
+            RectI::new(badge_x, fallback_y, badge_w, badge_h)
+        });
 
     ToolbarLayout {
         main_bar,
@@ -632,6 +653,35 @@ pub fn compute_toolbar(
         separators,
         scale,
     }
+}
+
+/// 仅计算框选阶段所需的尺寸标签矩形（零堆分配），用于框选拖拽热路径。
+pub fn compute_size_badge(
+    sel: RectI,
+    monitors: &[MonitorBox],
+    bounds_w: i32,
+    bounds_h: i32,
+) -> RectI {
+    let mon = monitor_for_rect(sel, monitors, bounds_w, bounds_h);
+    let scale = mon.scale.clamp(1.0, 2.5);
+    let s = |v: f32| (v * scale).round() as i32;
+    let edge_margin = s(8.0);
+    let badge_w = s(86.0);
+    let badge_h = s(24.0);
+    let mon_left = mon.x + edge_margin;
+    let mon_right = (mon.right() - edge_margin).max(mon_left + badge_w);
+    let mon_top = mon.y + edge_margin;
+    let mon_bottom = (mon.bottom() - edge_margin).max(mon_top + badge_h);
+    let badge_x = sel
+        .x
+        .clamp(mon_left, (mon_right - badge_w).max(mon_left));
+    let badge_above_y = sel.y - s(6.0) - badge_h;
+    let badge_y = if badge_above_y >= mon_top {
+        badge_above_y
+    } else {
+        (sel.y + s(6.0)).min((mon_bottom - badge_h).max(mon_top))
+    };
+    RectI::new(badge_x, badge_y, badge_w, badge_h)
 }
 
 pub fn button_tooltip(action: ToolbarAction, is_en: bool) -> &'static str {
@@ -1333,27 +1383,200 @@ pub fn stamp_stroke_incremental(
     (frame_dirty, next_tail_dirty)
 }
 
-/// 增量应用一段马赛克（对齐网格平均色幂等，重复扫过同格结果不变），返回脏矩形。
+/// 从干净的 `committed_sel` 采样并增量应用一段马赛克（绝不把叠加工具栏像素平均进画面），返回脏矩形。
 #[allow(clippy::too_many_arguments)]
 pub fn stamp_mosaic_segment(
     buf: &mut [u32],
+    committed_sel: &[u32],
     stride: i32,
     height: i32,
-    clip: RectI,
+    sel: RectI,
     p0: (i32, i32),
     p1: (i32, i32),
     radius: i32,
     block: i32,
 ) -> Option<RectI> {
-    let pts = if p0 == p1 { vec![p0] } else { vec![p0, p1] };
-    apply_mosaic_stroke(buf, stride, height, clip, &pts, radius, block);
+    let one = [p0];
+    let two = [p0, p1];
+    let pts: &[(i32, i32)] = if p0 == p1 { &one } else { &two };
+    apply_mosaic_from_committed(
+        buf,
+        committed_sel,
+        stride,
+        height,
+        sel,
+        sel,
+        pts,
+        radius,
+        block,
+    );
     let b = block.max(4);
     let pad = radius.max(b) + b + 2;
     let lx = p0.0.min(p1.0) - pad;
     let ty = p0.1.min(p1.1) - pad;
     let rx = p0.0.max(p1.0) + pad + 1;
     let by = p0.1.max(p1.1) + pad + 1;
-    RectI::new(lx, ty, rx - lx, by - ty).intersect(clip)
+    RectI::new(lx, ty, rx - lx, by - ty).intersect(sel)
+}
+
+/// 还原 `sub ∩ sel` 区域内的干净底图并按原图网格重算当前马赛克笔画，保留同笔此前已打码的网格且不错色。
+#[allow(clippy::too_many_arguments)]
+pub fn restore_mosaic_rect(
+    buf: &mut [u32],
+    committed_sel: &[u32],
+    stride: i32,
+    height: i32,
+    sel: RectI,
+    sub: RectI,
+    points: &[(i32, i32)],
+    radius: i32,
+    block: i32,
+) {
+    let sw = sel.w.max(0) as usize;
+    let sh = sel.h.max(0) as usize;
+    if committed_sel.len() < sw * sh {
+        return;
+    }
+    let Some(clipped) = sub
+        .intersect(sel)
+        .and_then(|r| r.intersect(RectI::new(0, 0, stride, height)))
+    else {
+        return;
+    };
+    let dx0 = (clipped.x - sel.x) as usize;
+    let w = clipped.w as usize;
+    let stride_u = stride as usize;
+    for y in clipped.y..clipped.bottom() {
+        let dst_start = (y as usize) * stride_u + (clipped.x as usize);
+        let src_start = ((y - sel.y) as usize) * sw + dx0;
+        buf[dst_start..dst_start + w].copy_from_slice(&committed_sel[src_start..src_start + w]);
+    }
+    apply_mosaic_from_committed(
+        buf,
+        committed_sel,
+        stride,
+        height,
+        sel,
+        clipped,
+        points,
+        radius,
+        block,
+    );
+}
+
+/// 从 `committed_sel` 求对齐网格块均色并写入 `buf` 的 `write_clip` 范围内，保证跨栏交界处网格均值完全一致。
+#[allow(clippy::too_many_arguments)]
+fn apply_mosaic_from_committed(
+    buf: &mut [u32],
+    committed_sel: &[u32],
+    stride: i32,
+    height: i32,
+    sel: RectI,
+    write_clip: RectI,
+    points: &[(i32, i32)],
+    radius: i32,
+    block: i32,
+) {
+    let sw = sel.w.max(0) as usize;
+    let sh = sel.h.max(0) as usize;
+    if points.is_empty() || committed_sel.len() < sw * sh {
+        return;
+    }
+    let Some(wclip) = write_clip
+        .intersect(sel)
+        .and_then(|r| r.intersect(RectI::new(0, 0, stride, height)))
+    else {
+        return;
+    };
+    let b = block.max(4);
+    let r = radius.max(b) as f32;
+    let pad = r.ceil() as i32 + b;
+
+    let mut min_x = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut min_y = i32::MAX;
+    let mut max_y = i32::MIN;
+    for &(x, y) in points {
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    let bx0 = ((min_x - pad).max(wclip.x).max(0) / b) * b;
+    let bx1 = (max_x + pad).min(wclip.right() - 1).min(stride - 1);
+    let by0 = ((min_y - pad).max(wclip.y).max(0) / b) * b;
+    let by1 = (max_y + pad).min(wclip.bottom() - 1).min(height - 1);
+    if bx0 > bx1 || by0 > by1 {
+        return;
+    }
+
+    let mut by = by0;
+    while by <= by1 {
+        let cy = by as f32 + b as f32 * 0.5;
+        let mut bx = bx0;
+        while bx <= bx1 {
+            let cx = bx as f32 + b as f32 * 0.5;
+            let hit = if points.len() == 1 {
+                let dx = cx - (points[0].0 as f32 + 0.5);
+                let dy = cy - (points[0].1 as f32 + 0.5);
+                dx * dx + dy * dy <= r * r
+            } else {
+                points.windows(2).any(|pair| {
+                    dist_point_to_segment(
+                        cx,
+                        cy,
+                        pair[0].0 as f32 + 0.5,
+                        pair[0].1 as f32 + 0.5,
+                        pair[1].0 as f32 + 0.5,
+                        pair[1].1 as f32 + 0.5,
+                    ) <= r
+                })
+            };
+            if hit {
+                // 采样始终按完整选区 `sel` 内的对齐网格块计算，保证与整笔提交颜色完全一致。
+                let sx0 = bx.max(sel.x).max(0);
+                let sx1 = (bx + b).min(sel.right()).min(stride);
+                let sy0 = by.max(sel.y).max(0);
+                let sy1 = (by + b).min(sel.bottom()).min(height);
+                let wx0 = sx0.max(wclip.x);
+                let wx1 = sx1.min(wclip.right());
+                let wy0 = sy0.max(wclip.y);
+                let wy1 = sy1.min(wclip.bottom());
+                if sx0 < sx1 && sy0 < sy1 && wx0 < wx1 && wy0 < wy1 {
+                    let mut sum_b = 0u64;
+                    let mut sum_g = 0u64;
+                    let mut sum_r = 0u64;
+                    let mut count = 0u64;
+                    for y in sy0..sy1 {
+                        let srow = (y - sel.y) as usize * sw;
+                        for x in sx0..sx1 {
+                            let px = committed_sel[srow + (x - sel.x) as usize];
+                            sum_b += u64::from(px & 0xFF);
+                            sum_g += u64::from((px >> 8) & 0xFF);
+                            sum_r += u64::from((px >> 16) & 0xFF);
+                            count += 1;
+                        }
+                    }
+                    if let (Some(avg_b), Some(avg_g), Some(avg_r)) = (
+                        sum_b.checked_div(count),
+                        sum_g.checked_div(count),
+                        sum_r.checked_div(count),
+                    ) {
+                        let avg = (avg_b as u32)
+                            | ((avg_g as u32) << 8)
+                            | ((avg_r as u32) << 16)
+                            | 0xFF00_0000;
+                        for y in wy0..wy1 {
+                            let row = (y * stride) as usize;
+                            buf[row + wx0 as usize..row + wx1 as usize].fill(avg);
+                        }
+                    }
+                }
+            }
+            bx += b;
+        }
+        by += b;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2453,11 +2676,12 @@ fn draw_confirm_icon(
 #[cfg(test)]
 mod tests {
     use super::{
-        annotation_dirty_rect, apply_handle_drag, button_tooltip, compute_toolbar, dim_buffer,
-        draw_selection_chrome, draw_toolbar, draw_toolbar_bars, hit_handle,
-        render_non_text_annotation, restore_stroke_mask_rect, rgb_to_bgra,
-        should_append_stroke_point, stamp_mosaic_segment, stamp_stroke_incremental, Annotation,
-        CanvasState, DragHandle, MonitorBox, RectI, StrokeStyle, Tool, ToolbarAction, PALETTE,
+        annotation_dirty_rect, apply_handle_drag, button_tooltip, compute_size_badge,
+        compute_toolbar, dim_buffer, draw_selection_chrome, draw_toolbar, draw_toolbar_bars,
+        hit_handle, render_non_text_annotation, restore_mosaic_rect, restore_stroke_mask_rect,
+        rgb_to_bgra, should_append_stroke_point, stamp_mosaic_segment, stamp_stroke_incremental,
+        Annotation, CanvasState, DragHandle, MonitorBox, RectI, StrokeStyle, Tool, ToolbarAction,
+        PALETTE,
     };
 
     #[test]
@@ -2862,7 +3086,7 @@ mod tests {
             }
         }
 
-        // 5. 增量马赛克重复扫过同一网格保持幂等
+        // 5. 增量马赛克重复扫过同一网格保持幂等，且跨工具栏局部还原后与整笔渲染逐像素一致
         let mut mos = vec![0u32; (w * h) as usize];
         for y in 0..h {
             for x in 0..w {
@@ -2870,12 +3094,127 @@ mod tests {
                 mos[(y * w + x) as usize] = rgb_to_bgra(c);
             }
         }
-        let d_mos = stamp_mosaic_segment(&mut mos, w, h, sel, (30, 30), (70, 50), 12, 8)
-            .expect("mosaic dirty rect");
+        let mut mos_committed = vec![0u32; (sel.w * sel.h) as usize];
+        for y in 0..sel.h {
+            let src_start = ((sel.y + y) * w + sel.x) as usize;
+            let dst_start = (y * sel.w) as usize;
+            mos_committed[dst_start..dst_start + sel.w as usize]
+                .copy_from_slice(&mos[src_start..src_start + sel.w as usize]);
+        }
+        let d_mos = stamp_mosaic_segment(
+            &mut mos,
+            &mos_committed,
+            w,
+            h,
+            sel,
+            (30, 30),
+            (70, 50),
+            12,
+            8,
+        )
+        .expect("mosaic dirty rect");
         assert!(d_mos.w > 0 && d_mos.h > 0);
         let after_first = mos.clone();
-        let _ = stamp_mosaic_segment(&mut mos, w, h, sel, (30, 30), (70, 50), 12, 8);
+        let _ = stamp_mosaic_segment(
+            &mut mos,
+            &mos_committed,
+            w,
+            h,
+            sel,
+            (30, 30),
+            (70, 50),
+            12,
+            8,
+        );
         assert_eq!(mos, after_first);
+    }
+
+    #[test]
+    fn size_badge_never_overlaps_toolbar_and_fast_badge_stays_in_bounds() {
+        let mon = [MonitorBox {
+            x: 0,
+            y: 0,
+            w: 800,
+            h: 600,
+            scale: 1.0,
+        }];
+        let cases = [
+            RectI::new(0, 0, 800, 600),
+            RectI::new(0, 0, 420, 110),
+            RectI::new(200, 520, 360, 75),
+            RectI::new(30, 20, 120, 80),
+            RectI::new(10, 10, 8, 8),
+        ];
+        for sel in cases {
+            let tb = compute_toolbar(sel, Tool::Brush, &mon, 800, 600);
+            assert!(
+                tb.size_badge.intersect(tb.main_bar).is_none(),
+                "badge {:?} intersected main_bar {:?} for sel {:?}",
+                tb.size_badge,
+                tb.main_bar,
+                sel
+            );
+            if let Some(sub) = tb.sub_bar {
+                assert!(
+                    tb.size_badge.intersect(sub).is_none(),
+                    "badge {:?} intersected sub_bar {:?} for sel {:?}",
+                    tb.size_badge,
+                    sub,
+                    sel
+                );
+            }
+            let fast_badge = compute_size_badge(sel, &mon, 800, 600);
+            assert!(fast_badge.x >= 0 && fast_badge.y >= 0);
+            assert!(fast_badge.right() <= 800 && fast_badge.bottom() <= 600);
+        }
+    }
+
+    #[test]
+    fn restore_mosaic_rect_matches_full_render_across_partial_overlap() {
+        let w = 120;
+        let h = 120;
+        let sel = RectI::new(10, 10, 100, 100);
+        let mut base = vec![0u32; (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let r = ((x * 5 + y * 3) % 256) as u8;
+                let g = ((x * 7 + y * 11) % 256) as u8;
+                let b = ((x * 13 + y * 2) % 256) as u8;
+                base[(y * w + x) as usize] = rgb_to_bgra([r, g, b]);
+            }
+        }
+        let mut committed_sel = vec![0u32; (sel.w * sel.h) as usize];
+        for y in 0..sel.h {
+            let src = ((sel.y + y) * w + sel.x) as usize;
+            let dst = (y * sel.w) as usize;
+            committed_sel[dst..dst + sel.w as usize]
+                .copy_from_slice(&base[src..src + sel.w as usize]);
+        }
+        let pts = vec![(20, 25), (50, 45), (85, 75)];
+        let mut full = base.clone();
+        render_non_text_annotation(
+            &mut full,
+            w,
+            h,
+            sel,
+            &Annotation::Mosaic {
+                points: pts.clone(),
+                radius: 12,
+                block: 10,
+            },
+        );
+        // 模拟部分区域被工具栏覆盖后局部还原（故意把 sub 边界落在网格块中间）
+        let mut live = base;
+        for pair in pts.windows(2) {
+            let _ = stamp_mosaic_segment(&mut live, &committed_sel, w, h, sel, pair[0], pair[1], 12, 10);
+        }
+        let overlap = RectI::new(33, 31, 37, 29);
+        for y in overlap.y..overlap.bottom() {
+            let row = (y * w) as usize;
+            live[row + overlap.x as usize..row + overlap.right() as usize].fill(0xFF12_3456);
+        }
+        restore_mosaic_rect(&mut live, &committed_sel, w, h, sel, overlap, &pts, 12, 10);
+        assert_eq!(live, full);
     }
 
     #[test]

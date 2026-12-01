@@ -34,39 +34,60 @@ enum Payload {
     Image { png: Vec<u8>, hash: String },
 }
 
-fn payload(state: &State<'_, Mutex<AppState>>, id: i64, as_text: bool, view: &str) -> Result<Payload, String> {
-    let (kind, content, language, ocr_text, file_path, hash) = {
-        let guard = state.lock().map_err(|_| "状态锁失败".to_string())?;
-        let clip = guard
-            .clips
-            .iter()
-            .find(|clip| clip.id == id)
-            .ok_or("记录不存在")?;
-        (
-            clip.kind.clone(),
-            clip.content.clone(),
-            clip.language.clone(),
-            clip.ocr_text.clone(),
-            clip.file_path.clone(),
-            clip.hash.clone(),
-        )
+struct ClipSource {
+    kind: String,
+    content: String,
+    language: Option<String>,
+    ocr_text: Option<String>,
+    file_path: Option<String>,
+    hash: Option<String>,
+    as_text: bool,
+    view: String,
+}
+
+fn load_clip_source(
+    state: &State<'_, Mutex<AppState>>,
+    id: i64,
+    as_text: bool,
+    view: String,
+) -> Result<(ClipSource, isize), String> {
+    let guard = state.lock().map_err(|_| "状态锁失败".to_string())?;
+    let clip = guard
+        .clips
+        .iter()
+        .find(|clip| clip.id == id)
+        .ok_or("记录不存在")?;
+    let source = ClipSource {
+        kind: clip.kind.clone(),
+        content: clip.content.clone(),
+        language: clip.language.clone(),
+        ocr_text: clip.ocr_text.clone(),
+        file_path: clip.file_path.clone(),
+        hash: clip.hash.clone(),
+        as_text,
+        view,
     };
-    if kind != "image" {
-        let text = if kind == "code" {
-            crate::detect::present_code(&content, language.as_deref(), view)
+    Ok((source, guard.previous_hwnd))
+}
+
+fn resolve_payload(source: ClipSource) -> Result<Payload, String> {
+    if source.kind != "image" {
+        let text = if source.kind == "code" {
+            crate::detect::present_code(&source.content, source.language.as_deref(), &source.view)
         } else {
-            content
+            source.content
         };
         return Ok(Payload::Text(text));
     }
-    if as_text {
-        let text = ocr_text
+    if source.as_text {
+        let text = source
+            .ocr_text
             .filter(|text| !text.trim().is_empty())
             .ok_or("这张图还没有识别出文字")?;
         return Ok(Payload::Text(text));
     }
-    let path = file_path.ok_or("这条记录没有图片")?;
-    let hash = hash.ok_or("这条记录没有图片")?;
+    let path = source.file_path.ok_or("这条记录没有图片")?;
+    let hash = source.hash.ok_or("这条记录没有图片")?;
     let png = std::fs::read(&path).map_err(|err| format!("无法读取图片: {err}"))?;
     Ok(Payload::Image { png, hash })
 }
@@ -177,8 +198,9 @@ pub async fn preview_code(state: State<'_, Mutex<AppState>>, id: i64, view: Stri
 
 #[tauri::command]
 pub async fn copy_clip(state: State<'_, Mutex<AppState>>, id: i64, as_text: bool, view: Option<String>) -> Result<(), String> {
-    let data = payload(&state, id, as_text, view.as_deref().unwrap_or("raw"))?;
+    let (source, _) = load_clip_source(&state, id, as_text, view.unwrap_or_else(|| "raw".into()))?;
     tauri::async_runtime::spawn_blocking(move || {
+        let data = resolve_payload(source)?;
         let _gate = try_clipboard_action()?;
         write_payload(&data)
     })
@@ -194,14 +216,13 @@ pub async fn paste_clip(
     as_text: bool,
     view: Option<String>,
 ) -> Result<(), String> {
-    let data = payload(&state, id, as_text, view.as_deref().unwrap_or("raw"))?;
-    let hwnd = {
-        let guard = state.lock().map_err(|_| "状态锁失败".to_string())?;
-        guard.previous_hwnd
-    };
-    tauri::async_runtime::spawn_blocking(move || paste_into(app, data, hwnd))
-        .await
-        .map_err(|_| "粘贴被中断".to_string())?
+    let (source, hwnd) = load_clip_source(&state, id, as_text, view.unwrap_or_else(|| "raw".into()))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let data = resolve_payload(source)?;
+        paste_into(app, data, hwnd)
+    })
+    .await
+    .map_err(|_| "粘贴被中断".to_string())?
 }
 
 fn paste_into(app: AppHandle, data: Payload, hwnd: isize) -> Result<(), String> {

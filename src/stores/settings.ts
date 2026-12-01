@@ -54,6 +54,8 @@ export const useSettingsStore = defineStore("settings", () => {
   let listening = false;
   let captureSession = 0;
   let committingCapture = false;
+  let updateSeq = 0;
+  let updateChain: Promise<void> = Promise.resolve();
 
   watch(guideOpen, (open) => {
     if (!("__TAURI_INTERNALS__" in window)) return;
@@ -74,36 +76,54 @@ export const useSettingsStore = defineStore("settings", () => {
     }
     if (!listening && "__TAURI_INTERNALS__" in window) {
       listening = true;
+      const stops: (() => void)[] = [];
       try {
-        await Promise.all([
-          listen<Settings>("settings-changed", (event) => {
+        stops.push(
+          await listen<Settings>("settings-changed", (event) => {
             settings.value = event.payload;
             applyTheme(event.payload.theme);
             applyLocale(event.payload.language);
           }),
-          listen("shortcut-capture-cancel", () => {
+        );
+        stops.push(
+          await listen("shortcut-capture-cancel", () => {
             captureSession += 1;
             capturing.value = null;
             error.value = "";
           }),
-        ]);
+        );
       } catch (err) {
+        for (const stop of stops) stop();
         listening = false;
         error.value = message(err);
       }
     }
   }
 
-  async function update(patch: SettingsPatch) {
-    error.value = "";
-    try {
-      settings.value = await updateSettings(patch);
-      applyTheme(settings.value.theme);
-      applyLocale(settings.value.language);
-    } catch (err) {
-      error.value = message(err);
-      throw err;
-    }
+  function update(patchOrBuilder: SettingsPatch | ((current: Settings) => SettingsPatch | null)) {
+    const run = async () => {
+      const patch = typeof patchOrBuilder === "function" ? patchOrBuilder(settings.value) : patchOrBuilder;
+      if (!patch) return;
+      error.value = "";
+      const seq = ++updateSeq;
+      try {
+        const next = await updateSettings(patch);
+        if (seq === updateSeq) {
+          settings.value = next;
+          applyTheme(next.theme);
+          applyLocale(next.language);
+        }
+      } catch (err) {
+        error.value = message(err);
+        throw err;
+      }
+    };
+    const task = updateChain.then(run, run);
+    updateChain = task.then(
+      () => {},
+      () => {},
+    );
+    return task;
   }
 
   async function setLanguage(language: AppLocale) {
@@ -126,6 +146,7 @@ export const useSettingsStore = defineStore("settings", () => {
     const session = ++captureSession;
     error.value = "";
     capturing.value = field;
+    if (!("__TAURI_INTERNALS__" in window)) return;
     try {
       await beginShortcutCapture();
       if (session !== captureSession) return;
@@ -149,7 +170,14 @@ export const useSettingsStore = defineStore("settings", () => {
       await update(patch);
       if (session === captureSession) {
         capturing.value = null;
-        await endShortcutCapture();
+        if ("__TAURI_INTERNALS__" in window) {
+          try {
+            await endShortcutCapture();
+          } catch (err) {
+            error.value = message(err);
+            throw err;
+          }
+        }
       }
     } finally {
       committingCapture = false;

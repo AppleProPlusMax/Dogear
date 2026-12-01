@@ -37,6 +37,16 @@ fn pending_set() -> &'static Mutex<std::collections::HashSet<i64>> {
     PENDING_IDS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
 }
 
+struct PendingGuard(i64);
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = pending_set().lock() {
+            set.remove(&self.0);
+        }
+    }
+}
+
 /// 串行后台队列：图片入库后排进来，识别完通过 `ocr-updated` 通知前端。
 pub fn start_queue(app: AppHandle) {
     let (tx, rx) = channel::<i64>();
@@ -46,9 +56,6 @@ pub fn start_queue(app: AppHandle) {
     std::thread::spawn(move || {
         for id in rx {
             recognize_clip(&app, id);
-            if let Ok(mut set) = pending_set().lock() {
-                set.remove(&id);
-            }
         }
     });
 }
@@ -70,6 +77,7 @@ pub fn enqueue(id: i64) {
 }
 
 fn recognize_clip(app: &AppHandle, id: i64) {
+    let pending = PendingGuard(id);
     let Some(state) = app.try_state::<Mutex<crate::state::AppState>>() else {
         return;
     };
@@ -133,11 +141,9 @@ fn recognize_clip(app: &AppHandle, id: i64) {
         status.ocr_text.as_deref(),
         status.ocr_lang.as_deref(),
     );
+    // 在释放 mutation 锁和发出 ocr-updated 之前先移出 PENDING_IDS，防止前端立刻点重试被误判为仍在队列中而永久卡住。
+    drop(pending);
     drop(_mutation);
-    // 在发出 ocr-updated 之前先移出 PENDING_IDS，防止前端立刻点重试被误判为仍在队列中而永久卡住。
-    if let Ok(mut set) = pending_set().lock() {
-        set.remove(&id);
-    }
     let _ = app.emit("ocr-updated", status);
 }
 
@@ -161,22 +167,23 @@ pub fn recognize_png(path: &Path) -> Result<OcrReport, String> {
     // 同一张放大后的图给两个引擎用，避免英文图被中文引擎认成错字。
     let bitmap = decode_png(&bytes, max_edge)?;
     let (engine, mut language, warning) = pick_engine(&available)?;
-    let first = recognize_bitmap(&engine, &bitmap)?;
-    let had_spaces = has_cjk_internal_space(&first);
+    let (raw_first, first) = recognize_bitmap(&engine, &bitmap)?;
+    let had_spaces = has_cjk_internal_space(&raw_first);
     let mut text = first.clone();
     let already_latin = language.to_ascii_lowercase().starts_with("en");
     if !already_latin && prefers_latin(&first) {
         if let Some((english, tag)) = engine_for(&["en-US", "en-GB", "en"]) {
-            let second = recognize_bitmap(&english, &bitmap)?;
-            if should_use_latin_result(&first, &second) {
-                text = second;
-                language = tag;
+            if let Ok((_, second)) = recognize_bitmap(&english, &bitmap) {
+                if should_use_latin_result(&first, &second) {
+                    text = second;
+                    language = tag;
+                }
             }
         }
     }
     Ok(OcrReport {
         text,
-        raw_text: first,
+        raw_text: raw_first,
         language,
         elapsed_ms: started.elapsed().as_millis() as u64,
         had_cjk_internal_spaces: had_spaces,
@@ -185,13 +192,15 @@ pub fn recognize_png(path: &Path) -> Result<OcrReport, String> {
     })
 }
 
-fn recognize_bitmap(engine: &OcrEngine, bitmap: &SoftwareBitmap) -> Result<String, String> {
+fn recognize_bitmap(engine: &OcrEngine, bitmap: &SoftwareBitmap) -> Result<(String, String), String> {
     let result = engine
         .RecognizeAsync(bitmap)
         .map_err(|err| format!("RecognizeAsync 失败: {err}"))?
         .get()
         .map_err(|err| format!("识别等待失败: {err}"))?;
-    Ok(strip_cjk_internal_spaces(&layout_text(&result)?))
+    let raw = layout_text(&result)?;
+    let cleaned = strip_cjk_internal_spaces(&raw);
+    Ok((raw, cleaned))
 }
 
 fn engine_for(tags: &[&str]) -> Option<(OcrEngine, String)> {
@@ -267,18 +276,36 @@ fn layout_text(result: &OcrResult) -> Result<String, String> {
     if words.is_empty() {
         return Ok(String::new());
     }
+    Ok(layout_placed_words(words))
+}
+
+fn layout_placed_words(mut words: Vec<PlacedWord>) -> String {
+    if words.is_empty() {
+        return String::new();
+    }
     words.sort_by(|a, b| {
-        a.y.partial_cmp(&b.y)
+        let a_cy = a.y + a.h * 0.5;
+        let b_cy = b.y + b.h * 0.5;
+        a_cy.partial_cmp(&b_cy)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then(a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
     });
 
     let mut rows: Vec<Vec<PlacedWord>> = Vec::new();
     for word in words {
+        let word_cy = word.y + word.h * 0.5;
         let same_row = rows.last().is_some_and(|row| {
-            let anchor = row.iter().map(|item| item.y).sum::<f32>() / row.len() as f32;
-            let height = row.iter().fold(word.h, |max, item| max.max(item.h)).max(1.0);
-            (word.y - anchor).abs() <= height * 0.5
+            let mut weighted_cy = 0.0f32;
+            let mut weight_sum = 0.0f32;
+            let mut max_h = word.h;
+            for item in row {
+                let w = item.h.max(1.0);
+                weighted_cy += (item.y + item.h * 0.5) * w;
+                weight_sum += w;
+                max_h = max_h.max(item.h);
+            }
+            let anchor = weighted_cy / weight_sum.max(1.0);
+            (word_cy - anchor).abs() <= max_h.max(1.0) * 0.5
         });
         if same_row {
             rows.last_mut().expect("刚确认过这一行存在").push(word);
@@ -292,7 +319,7 @@ fn layout_text(result: &OcrResult) -> Result<String, String> {
         row.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
         lines_out.push(join_row(&row));
     }
-    Ok(lines_out.join("\n"))
+    lines_out.join("\n")
 }
 
 fn join_row(row: &[PlacedWord]) -> String {
@@ -548,6 +575,16 @@ mod tests {
             PlacedWord { text: "OCR".into(), x: 100.0, y: 0.0, w: 36.0, h: 20.0 },
         ];
         assert_eq!(join_row(&row), "折角测试 OCR");
+    }
+
+    #[test]
+    fn layout_placed_words_keeps_baseline_punctuation_and_splits_next_line() {
+        let words = vec![
+            PlacedWord { text: "Hello".into(), x: 10.0, y: 10.0, w: 50.0, h: 20.0 },
+            PlacedWord { text: ".".into(), x: 61.0, y: 26.0, w: 4.0, h: 4.0 },
+            PlacedWord { text: "World".into(), x: 10.0, y: 36.0, w: 50.0, h: 20.0 },
+        ];
+        assert_eq!(super::layout_placed_words(words), "Hello.\nWorld");
     }
 
     #[test]

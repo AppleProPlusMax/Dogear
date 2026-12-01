@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, nextTick, ref, watch } from "vue";
 
 const props = defineProps<{
   open: boolean;
@@ -15,6 +15,7 @@ const emit = defineEmits<{
 }>();
 
 const frameEl = ref<HTMLElement | null>(null);
+const closeBtn = ref<HTMLButtonElement | null>(null);
 const viewScale = ref(1);
 const viewX = ref(0);
 const viewY = ref(0);
@@ -47,9 +48,12 @@ function clampOffset(x: number, y: number, scale: number) {
 }
 
 watch(
-  () => [props.open, props.clipId] as const,
+  () => [props.open && Boolean(props.src), props.clipId] as const,
   ([isOpen, id], [wasOpen, prevId]) => {
-    if (isOpen && (!wasOpen || id !== prevId)) resetViewer();
+    if (isOpen && (!wasOpen || id !== prevId)) {
+      resetViewer();
+      void nextTick(() => frameEl.value?.focus({ preventScroll: true }));
+    }
   },
 );
 
@@ -125,11 +129,13 @@ function onViewerPointerUp(event: PointerEvent) {
       v-if="open && src"
       ref="frameEl"
       class="viewer"
+      tabindex="-1"
       role="dialog"
       aria-modal="true"
       :aria-label="label"
       @click="onViewerBackdrop"
       @wheel.prevent="onViewerWheel"
+      @keydown.tab.prevent="closeBtn?.focus()"
     >
       <img
         :src="src"
@@ -143,7 +149,7 @@ function onViewerPointerUp(event: PointerEvent) {
         @dblclick.stop="resetViewer"
         @click.stop
       />
-      <button type="button" class="viewer-x" :aria-label="closeLabel" @click.stop="emit('close', $event)">
+      <button ref="closeBtn" type="button" class="viewer-x" :aria-label="closeLabel" @click.stop="emit('close', $event)">
         <svg viewBox="0 0 24 24" aria-hidden="true">
           <path d="M7 7l10 10M17 7L7 17" />
         </svg>
@@ -165,6 +171,9 @@ function onViewerPointerUp(event: PointerEvent) {
   background: var(--scrim);
   -webkit-app-region: no-drag;
   app-region: no-drag;
+}
+.viewer:focus {
+  outline: none;
 }
 .viewer img {
   position: relative;
@@ -212,6 +221,9 @@ function onViewerPointerUp(event: PointerEvent) {
 .viewer-enter-active,
 .viewer-leave-active {
   transition: opacity 160ms var(--ease);
+}
+.viewer-leave-active {
+  pointer-events: none;
 }
 .viewer-enter-from,
 .viewer-leave-to {

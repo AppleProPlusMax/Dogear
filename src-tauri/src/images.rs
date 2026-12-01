@@ -118,8 +118,12 @@ pub fn ensure_thumbnail(file_path: &Path, thumb_path: &Path) -> Result<(), Strin
 }
 
 pub fn read_as_data_url(path: &Path) -> Result<String, String> {
+    const PREFIX: &str = "data:image/png;base64,";
     let bytes = std::fs::read(path).map_err(|err| format!("无法读取图片: {err}"))?;
-    Ok(format!("data:image/png;base64,{}", base64(&bytes)))
+    let mut out = String::with_capacity(PREFIX.len() + bytes.len().div_ceil(3) * 4);
+    out.push_str(PREFIX);
+    encode_base64_into(&bytes, &mut out);
+    Ok(out)
 }
 
 /// 把一帧 BGRA 像素编码成 PNG。
@@ -407,13 +411,14 @@ fn cleanup_orphans_in(dir: &Path, clips: &[crate::state::Clip]) -> usize {
         if !path.is_file() {
             continue;
         }
-        if path.extension().and_then(|ext| ext.to_str()) != Some("png") {
+        let ext = path.extension().and_then(|ext| ext.to_str());
+        if !matches!(ext, Some("png" | "tmp")) {
             continue;
         }
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !kept.contains(name) && std::fs::remove_file(&path).is_ok() {
+        if (ext == Some("tmp") || !kept.contains(name)) && std::fs::remove_file(&path).is_ok() {
             removed += 1;
         }
     }
@@ -430,9 +435,9 @@ pub fn hash(bytes: &[u8]) -> String {
     format!("{hash:016x}")
 }
 
-fn base64(bytes: &[u8]) -> String {
+fn encode_base64_into(bytes: &[u8], out: &mut String) {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    out.reserve(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = *chunk.get(1).unwrap_or(&0) as u32;
@@ -451,6 +456,12 @@ fn base64(bytes: &[u8]) -> String {
             '='
         });
     }
+}
+
+#[cfg(test)]
+fn base64(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    encode_base64_into(bytes, &mut out);
     out
 }
 
@@ -544,6 +555,7 @@ mod tests {
         std::fs::write(dir.join("keep1-thumb.png"), b"png").unwrap();
         std::fs::write(dir.join("stale.png"), b"png").unwrap();
         std::fs::write(dir.join("stale-thumb.png"), b"png").unwrap();
+        std::fs::write(dir.join("keep1.png.123-0.tmp"), b"partial").unwrap();
 
         let kept_clip = Clip {
             id: 1,
@@ -564,11 +576,14 @@ mod tests {
         };
 
         let removed = cleanup_orphans_in(&dir, &[kept_clip]);
-        assert_eq!(removed, 2);
+        assert_eq!(removed, 3);
         assert!(dir.join("keep1.png").exists());
         assert!(dir.join("keep1-thumb.png").exists());
         assert!(!dir.join("stale.png").exists());
         assert!(!dir.join("stale-thumb.png").exists());
+        assert!(!dir.join("keep1.png.123-0.tmp").exists());
+        let data_url = super::read_as_data_url(&dir.join("keep1.png")).unwrap();
+        assert_eq!(data_url, "data:image/png;base64,cG5n");
 
         remove_hashes_in(&dir, &["keep1".to_string()]);
         assert!(!dir.join("keep1.png").exists());

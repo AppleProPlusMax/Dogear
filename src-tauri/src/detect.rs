@@ -83,30 +83,30 @@ fn pretty_code(content: &str, language: Option<&str>) -> String {
 
 fn compact_code(content: &str, language: Option<&str>) -> String {
     match language {
-        Some("json") => compact_json(content).unwrap_or_else(|| collapse_ws(content, true)),
+        Some("json") => compact_json(content).unwrap_or_else(|| collapse_ws(content, true, true)),
         Some("python") | Some("shell") | None => content.to_string(),
         Some("sql") => {
             if has_line_comment(content, "--", true, false) {
                 collapse_ws_preserving_lines(content, "--", true, false)
             } else {
-                collapse_ws(content, false)
+                collapse_ws(content, true, false)
             }
         }
         Some("rust") => {
             if has_line_comment(content, "//", false, true) {
                 collapse_ws_preserving_lines(content, "//", false, true)
             } else {
-                collapse_ws(content, true)
+                collapse_ws(content, false, true)
             }
         }
         Some("js" | "ts" | "c" | "cpp" | "go" | "java") => {
             if has_line_comment(content, "//", true, true) {
                 collapse_ws_preserving_lines(content, "//", true, true)
             } else {
-                collapse_ws(content, true)
+                collapse_ws(content, true, true)
             }
         }
-        _ => collapse_ws(content, true),
+        _ => collapse_ws(content, true, true),
     }
 }
 
@@ -277,7 +277,7 @@ fn tidy_lines(text: &str) -> String {
     body
 }
 
-fn collapse_ws(text: &str, backslash_escape: bool) -> String {
+fn collapse_ws(text: &str, single_quote_strings: bool, backslash_escape: bool) -> String {
     let mut out = String::new();
     let mut spaced = false;
     let mut quote: Option<char> = None;
@@ -301,7 +301,7 @@ fn collapse_ws(text: &str, backslash_escape: bool) -> String {
             }
             continue;
         }
-        if ch == '\'' || ch == '"' || ch == '`' {
+        if ch == '"' || ch == '`' || (single_quote_strings && ch == '\'') {
             if spaced && !out.is_empty() {
                 out.push(' ');
             }
@@ -1291,10 +1291,17 @@ mod tests {
         let compact_tpl = present_code(tpl, Some("js"), "compact");
         assert!(compact_tpl.contains("`a\n  b   c`"));
 
-        // Rust 生命周期里的单引号不应干扰 // 注释识别
+        // Rust 生命周期里的单引号不应干扰 // 注释识别，无注释时也不能误开字符串模式
         let rust = "fn f(s: &'static str) {\n  // note\n  println!(\"{s}\");\n}";
         let compact_rust = present_code(rust, Some("rust"), "compact");
         assert!(compact_rust.contains("// note\nprintln!"));
+
+        let rust_no_comment = "fn f<'a>(s: &'a   str) -> &'static   str {\n    s\n}";
+        let compact_rust_plain = present_code(rust_no_comment, Some("rust"), "compact");
+        assert_eq!(
+            compact_rust_plain,
+            "fn f<'a>(s: &'a str) -> &'static str { s }"
+        );
 
         // 标准 SQL 中以反斜杠结尾的字符串不应把后续 FROM/WHERE 吞进引号
         let sql_bs = "SELECT 'C:\\' FROM files WHERE id = 1";

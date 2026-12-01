@@ -162,7 +162,16 @@ fn is_shell_chrome_class(class: &str) -> bool {
     )
 }
 
+fn is_capture_active(app: &AppHandle) -> bool {
+    app.try_state::<Mutex<AppState>>()
+        .and_then(|state| state.lock().ok().map(|guard| guard.capture_active))
+        .unwrap_or(false)
+}
+
 pub fn toggle(app: &AppHandle) {
+    if is_capture_active(app) {
+        return;
+    }
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
@@ -179,6 +188,9 @@ pub fn toggle(app: &AppHandle) {
 
 /// 再次启动、托盘「打开」都走这里：已经显示就只聚焦，缩在任务栏里就还原，不会再藏起来。
 pub fn open(app: &AppHandle) {
+    if is_capture_active(app) {
+        return;
+    }
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
@@ -258,6 +270,9 @@ pub fn reveal_after_failed_paste(app: &AppHandle) {
 }
 
 pub fn open_settings(app: &AppHandle) {
+    if is_capture_active(app) {
+        return;
+    }
     let Some(window) = app.get_webview_window("main") else {
         return;
     };

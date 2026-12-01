@@ -156,7 +156,17 @@ pub fn is_self_image(hash: &str) -> bool {
 pub fn source_exe() -> Option<String> {
     unsafe {
         let owner = window_exe(GetClipboardOwner().unwrap_or_default());
-        let foreground = window_exe(GetForegroundWindow());
+        // 仅当剪切板所有者缺失或是系统代理进程时才查询前台窗口，避免常见路径多做一次进程查询。
+        let needs_fg = match owner.as_deref() {
+            Some(name) if name.eq_ignore_ascii_case("dogear.exe") => false,
+            Some(name) => is_system_broker(name),
+            None => true,
+        };
+        let foreground = if needs_fg {
+            window_exe(GetForegroundWindow())
+        } else {
+            None
+        };
         pick_source(owner.as_deref(), foreground.as_deref())
     }
 }
@@ -186,14 +196,21 @@ unsafe fn window_exe(hwnd: windows::Win32::Foundation::HWND) -> Option<String> {
     let mut pid = 0u32;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
     let mut name = process_exe(pid)?;
+    if !name.eq_ignore_ascii_case("msedgewebview2.exe") {
+        return Some(name);
+    }
+    let parents = process_parent_map()?;
     let mut current = pid;
     for _ in 0..4 {
         if !name.eq_ignore_ascii_case("msedgewebview2.exe") {
             break;
         }
-        let Some(parent) = parent_pid(current) else {
+        let Some(&parent) = parents.get(&current) else {
             break;
         };
+        if parent == 0 || parent == current {
+            break;
+        }
         let Some(parent_name) = process_exe(parent) else {
             break;
         };
@@ -225,26 +242,21 @@ unsafe fn process_exe(pid: u32) -> Option<String> {
         .map(str::to_string)
 }
 
-unsafe fn parent_pid(pid: u32) -> Option<u32> {
+unsafe fn process_parent_map() -> Option<std::collections::HashMap<u32, u32>> {
     let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
     let mut entry: PROCESSENTRY32W = std::mem::zeroed();
     entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-    if Process32FirstW(snap, &mut entry).is_err() {
-        let _ = CloseHandle(snap);
-        return None;
-    }
-    loop {
-        if entry.th32ProcessID == pid {
-            let parent = entry.th32ParentProcessID;
-            let _ = CloseHandle(snap);
-            return Some(parent);
-        }
-        if Process32NextW(snap, &mut entry).is_err() {
-            break;
+    let mut parents = std::collections::HashMap::new();
+    if Process32FirstW(snap, &mut entry).is_ok() {
+        loop {
+            parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+            if Process32NextW(snap, &mut entry).is_err() {
+                break;
+            }
         }
     }
     let _ = CloseHandle(snap);
-    None
+    Some(parents)
 }
 
 pub fn read() -> ClipboardRead {
@@ -322,11 +334,22 @@ pub fn write_text(text: &str) -> Result<(), String> {
 
 /// 同时放 PNG 与 CF_DIB：新软件认 PNG（保留透明），老软件认 DIB。
 pub fn write_image(png: &[u8], hash: &str) -> Result<(), String> {
+    let decoded = crate::images::decode(png)?;
+    write_image_with_bgra(png, decoded.width, decoded.height, &decoded.bgra, hash)
+}
+
+/// 已有现成 BGRA 像素时直接构造 CF_DIB 并写入剪切板，避免把刚编码的 PNG 再完整解码一次。
+pub fn write_image_with_bgra(
+    png: &[u8],
+    width: u32,
+    height: u32,
+    bgra: &[u8],
+    hash: &str,
+) -> Result<(), String> {
     let _write_guard = CLIPBOARD_WRITE
         .lock()
         .map_err(|_| "剪切板写入锁失败".to_string())?;
-    let decoded = crate::images::decode(png)?;
-    let dib = build_dib(decoded.width, decoded.height, &decoded.bgra)?;
+    let dib = build_dib(width, height, bgra)?;
     unsafe {
         let png_format = RegisterClipboardFormatW(w!("PNG"));
         let mut pair = (HGLOBAL::default(), HGLOBAL::default());
@@ -496,28 +519,53 @@ enum ImageGrab {
 
 const MAX_DIB_BYTES: usize = 260 * 1024 * 1024;
 
+enum GlobalRead {
+    Data(Vec<u8>),
+    TooLarge,
+    Empty,
+}
+
+fn dib_exceeds_max_pixels(bytes: &[u8]) -> bool {
+    if bytes.len() < 40 {
+        return false;
+    }
+    let width = i32::from_le_bytes(bytes[4..8].try_into().unwrap_or([0; 4]));
+    let height = i32::from_le_bytes(bytes[8..12].try_into().unwrap_or([0; 4]));
+    width > 0 && height != 0 && i64::from(width) * i64::from(height.unsigned_abs()) > MAX_PIXELS
+}
+
 unsafe fn grab_image() -> ImageGrab {
     let png_format = RegisterClipboardFormatW(w!("PNG"));
     if png_format != 0 && IsClipboardFormatAvailable(png_format).is_ok() {
-        if let Some(bytes) = read_global(png_format, crate::images::MAX_PNG_BYTES) {
-            if let Some((w, h)) = crate::images::png_dimensions(&bytes) {
-                if i64::from(w) * i64::from(h) > MAX_PIXELS {
-                    return ImageGrab::Done(ClipboardRead::Ignored);
+        match read_global_checked(png_format, crate::images::MAX_PNG_BYTES) {
+            GlobalRead::TooLarge => return ImageGrab::Done(ClipboardRead::Ignored),
+            GlobalRead::Data(bytes) => {
+                if let Some((w, h)) = crate::images::png_dimensions(&bytes) {
+                    if i64::from(w) * i64::from(h) > MAX_PIXELS {
+                        return ImageGrab::Done(ClipboardRead::Ignored);
+                    }
+                    let hash = crate::images::hash(&bytes);
+                    return ImageGrab::Done(ClipboardRead::Image(ImageData { png: bytes, hash }));
                 }
-                let hash = crate::images::hash(&bytes);
-                return ImageGrab::Done(ClipboardRead::Image(ImageData { png: bytes, hash }));
             }
+            GlobalRead::Empty => {}
         }
     }
     for format in [CF_DIBV5, CF_DIB] {
         if IsClipboardFormatAvailable(format).is_err() {
             continue;
         }
-        let Some(bytes) = read_global(format, MAX_DIB_BYTES) else {
-            continue;
-        };
-        if let Some((width, height, bgra)) = decode_dib(&bytes) {
-            return ImageGrab::Pixels { width, height, bgra };
+        match read_global_checked(format, MAX_DIB_BYTES) {
+            GlobalRead::TooLarge => return ImageGrab::Done(ClipboardRead::Ignored),
+            GlobalRead::Data(bytes) => {
+                if dib_exceeds_max_pixels(&bytes) {
+                    return ImageGrab::Done(ClipboardRead::Ignored);
+                }
+                if let Some((width, height, bgra)) = decode_dib(&bytes) {
+                    return ImageGrab::Pixels { width, height, bgra };
+                }
+            }
+            GlobalRead::Empty => {}
         }
     }
     match duplicate_clipboard_bitmap() {
@@ -761,22 +809,34 @@ unsafe fn pixels_from_bitmap(bitmap: HBITMAP) -> Result<Option<(u32, u32, Vec<u8
 }
 
 unsafe fn read_global(format: u32, max_bytes: usize) -> Option<Vec<u8>> {
-    let handle = GetClipboardData(format).ok()?;
+    match read_global_checked(format, max_bytes) {
+        GlobalRead::Data(bytes) => Some(bytes),
+        GlobalRead::TooLarge | GlobalRead::Empty => None,
+    }
+}
+
+unsafe fn read_global_checked(format: u32, max_bytes: usize) -> GlobalRead {
+    let Ok(handle) = GetClipboardData(format) else {
+        return GlobalRead::Empty;
+    };
     if handle.is_invalid() {
-        return None;
+        return GlobalRead::Empty;
     }
     let global = HGLOBAL(handle.0);
     let size = windows::Win32::System::Memory::GlobalSize(global);
-    if size == 0 || size > max_bytes {
-        return None;
+    if size == 0 {
+        return GlobalRead::Empty;
+    }
+    if size > max_bytes {
+        return GlobalRead::TooLarge;
     }
     let locked = GlobalLock(global);
     if locked.is_null() {
-        return None;
+        return GlobalRead::Empty;
     }
     let bytes = std::slice::from_raw_parts(locked as *const u8, size).to_vec();
     let _ = GlobalUnlock(global);
-    Some(bytes)
+    GlobalRead::Data(bytes)
 }
 
 fn decode_unicode_units(units: &[u16]) -> ClipboardRead {
@@ -825,7 +885,7 @@ unsafe fn read_unicode() -> ClipboardRead {
 mod tests {
     use super::{
         build_dib, can_include_in_history_flag_is_denied, decode_dib, decode_unicode_units,
-        pick_source, ClipboardRead, MAX_CHARS,
+        dib_exceeds_max_pixels, pick_source, ClipboardRead, MAX_CHARS,
     };
 
     #[test]
@@ -945,5 +1005,21 @@ mod tests {
         with_palette[48..52].copy_from_slice(&[5, 6, 7, 0]);
         let (_, _, pal_bgra) = decode_dib(&with_palette).unwrap();
         assert_eq!(pal_bgra, vec![5, 6, 7, 255]);
+    }
+
+    #[test]
+    fn dib_exceeds_max_pixels_flags_huge_headers() {
+        let mut small = vec![0u8; 40];
+        small[0..4].copy_from_slice(&40u32.to_le_bytes());
+        small[4..8].copy_from_slice(&1920i32.to_le_bytes());
+        small[8..12].copy_from_slice(&1080i32.to_le_bytes());
+        assert!(!dib_exceeds_max_pixels(&small));
+
+        let mut huge = vec![0u8; 40];
+        huge[0..4].copy_from_slice(&40u32.to_le_bytes());
+        huge[4..8].copy_from_slice(&10_000i32.to_le_bytes());
+        huge[8..12].copy_from_slice(&(-10_000i32).to_le_bytes());
+        assert!(dib_exceeds_max_pixels(&huge));
+        assert!(!dib_exceeds_max_pixels(&[0u8; 8]));
     }
 }

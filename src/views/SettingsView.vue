@@ -101,12 +101,11 @@ async function addIgnore() {
   }
   store.error = "";
   const key = normalizeExeKey(name);
-  if (store.settings.ignoredApps.some((item) => normalizeExeKey(item) === key)) {
-    ignoreDraft.value = "";
-    return;
-  }
   try {
-    await store.update({ ignoredApps: [...store.settings.ignoredApps, name] });
+    await store.update((cur) => {
+      if (cur.ignoredApps.some((item) => normalizeExeKey(item) === key)) return null;
+      return { ignoredApps: [...cur.ignoredApps, name] };
+    });
     ignoreDraft.value = "";
   } catch {
     // 错误已写入 store.error
@@ -115,8 +114,9 @@ async function addIgnore() {
 
 function removeIgnore(name: string) {
   void store
-    .update({
-      ignoredApps: store.settings.ignoredApps.filter((item) => item !== name),
+    .update((cur) => {
+      const next = cur.ignoredApps.filter((item) => item !== name);
+      return next.length === cur.ignoredApps.length ? null : { ignoredApps: next };
     })
     .catch(() => {});
 }
@@ -196,7 +196,7 @@ async function onCaptureKey(event: KeyboardEvent) {
   event.preventDefault();
   event.stopPropagation();
   if (event.repeat) return;
-  if (event.key === "Escape") {
+  if (event.key === "Escape" || event.code === "Escape") {
     await store.cancelCapture();
     return;
   }
@@ -262,7 +262,7 @@ function onWindowBlur() {
 }
 
 function toggle(field: "launchAtLogin" | "pauseRecording" | "reduceTransparency" | "ocrAuto" | "autoHide" | "showSource") {
-  void store.update({ [field]: !store.settings[field] }).catch(() => {});
+  void store.update((cur) => ({ [field]: !cur[field] })).catch(() => {});
 }
 
 onMounted(() => {
@@ -301,8 +301,9 @@ onUnmounted(() => {
       <span class="edge"><WindowControls /></span>
     </header>
 
+    <p v-if="store.error" class="error" role="alert">{{ store.error }}</p>
+
     <div class="body">
-      <p v-if="store.error" class="error" role="alert">{{ store.error }}</p>
       <section>
         <h2>{{ t("general") }}</h2>
         <div class="row">
@@ -318,7 +319,7 @@ onUnmounted(() => {
               role="radio"
               :aria-checked="store.settings.language === item.id"
               :class="{ on: store.settings.language === item.id }"
-              @click="store.setLanguage(item.id)"
+              @click="store.setLanguage(item.id).catch(() => {})"
             >
               {{ item.label }}
             </button>
@@ -369,7 +370,7 @@ onUnmounted(() => {
               role="radio"
               :aria-checked="store.settings.windowPosition === item.id"
               :class="{ on: store.settings.windowPosition === item.id }"
-              @click="store.setWindowPosition(item.id)"
+              @click="store.setWindowPosition(item.id).catch(() => {})"
             >
               {{ item.label }}
             </button>
@@ -517,7 +518,7 @@ onUnmounted(() => {
               role="radio"
               :aria-checked="store.settings.theme === item.id"
               :class="{ on: store.settings.theme === item.id }"
-              @click="store.setTheme(item.id)"
+              @click="store.setTheme(item.id).catch(() => {})"
             >
               {{ item.label }}
             </button>
@@ -882,9 +883,13 @@ kbd {
   transform: translateX(16px);
 }
 .error {
+  flex: none;
+  margin: 0 20px 8px;
+  padding: 8px 10px;
+  border-radius: var(--r-ctl);
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
   color: var(--danger);
-  margin: 0 0 12px;
-  font-size: 13px;
+  font-size: 12.5px;
 }
 .version {
   flex: none;

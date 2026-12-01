@@ -6,8 +6,6 @@ export type AppLocale = "zh-CN" | "en";
 const zh = {
   language: "语言",
   languageHint: "界面和托盘菜单使用的语言",
-  zhCN: "简体中文",
-  en: "English",
   general: "通用",
   shortcuts: "快捷键",
   history: "记录",
@@ -146,13 +144,13 @@ const zh = {
   invalidAppName: "请输入有效的程序名，例如 WeChat.exe",
   showSource: "显示来源",
   showSourceHint: "在列表和预览里显示这段内容是从哪个程序复制的。",
+  filterTabs: "筛选类型",
+  clipHistory: "剪贴板历史",
 };
 
 const en: typeof zh = {
   language: "Language",
   languageHint: "Language used by the window and the tray menu",
-  zhCN: "简体中文",
-  en: "English",
   general: "General",
   shortcuts: "Shortcuts",
   history: "History",
@@ -291,6 +289,8 @@ const en: typeof zh = {
   invalidAppName: "Enter a valid process name, such as WeChat.exe",
   showSource: "Show source",
   showSourceHint: "Show which app a copy came from in the list and the preview.",
+  filterTabs: "Filter by type",
+  clipHistory: "Clipboard history",
 };
 
 export type MessageKey = keyof typeof zh;
