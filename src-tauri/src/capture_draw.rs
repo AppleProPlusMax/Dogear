@@ -93,6 +93,52 @@ impl RectI {
         let y1 = self.bottom().max(other.bottom());
         Self::new(x0, y0, x1 - x0, y1 - y0)
     }
+
+    pub fn intersect(self, other: Self) -> Option<Self> {
+        let x0 = self.x.max(other.x);
+        let y0 = self.y.max(other.y);
+        let x1 = self.right().min(other.right());
+        let y1 = self.bottom().min(other.bottom());
+        if x1 <= x0 || y1 <= y0 {
+            None
+        } else {
+            Some(Self::new(x0, y0, x1 - x0, y1 - y0))
+        }
+    }
+
+    /// 计算 `self \ cut` 的不相交矩形差集（最多 4 条边带），用于框选拖拽零冗余增量重绘。
+    pub fn subtract(self, cut: Self) -> Vec<Self> {
+        if self.w <= 0 || self.h <= 0 {
+            return Vec::new();
+        }
+        let Some(c) = self.intersect(cut) else {
+            return vec![self];
+        };
+        let mut out = Vec::with_capacity(4);
+        if c.y > self.y {
+            out.push(Self::new(self.x, self.y, self.w, c.y - self.y));
+        }
+        if self.bottom() > c.bottom() {
+            out.push(Self::new(
+                self.x,
+                c.bottom(),
+                self.w,
+                self.bottom() - c.bottom(),
+            ));
+        }
+        if c.x > self.x {
+            out.push(Self::new(self.x, c.y, c.x - self.x, c.h));
+        }
+        if self.right() > c.right() {
+            out.push(Self::new(
+                c.right(),
+                c.y,
+                self.right() - c.right(),
+                c.h,
+            ));
+        }
+        out
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -177,14 +223,6 @@ impl ToolbarLayout {
     pub fn hit_bar(&self, px: i32, py: i32) -> bool {
         self.main_bar.contains(px, py)
             || self.sub_bar.is_some_and(|bar| bar.contains(px, py))
-    }
-
-    pub fn bounds(&self) -> RectI {
-        let mut rect = self.main_bar.union(self.size_badge);
-        if let Some(sub) = self.sub_bar {
-            rect = rect.union(sub);
-        }
-        rect
     }
 }
 
@@ -723,6 +761,30 @@ fn dist_point_to_segment(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32) -
     ((px - proj_x).powi(2) + (py - proj_y).powi(2)).sqrt()
 }
 
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn segment_row_x_span(
+    fy: f32,
+    x0: f32,
+    y0: f32,
+    dx: f32,
+    dy: f32,
+    len: f32,
+    expand: f32,
+    min_x: i32,
+    max_x: i32,
+) -> (i32, i32) {
+    let abs_dy = dy.abs();
+    if abs_dy <= 2.0 || len <= 1e-3 {
+        return (min_x, max_x);
+    }
+    let x_center = x0 + (fy - y0) * (dx / dy);
+    let half_x = expand * len / abs_dy;
+    let sx0 = ((x_center - half_x).floor() as i32).max(min_x);
+    let sx1 = ((x_center + half_x).ceil() as i32).min(max_x);
+    (sx0, sx1)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_aa_segment(
     buf: &mut [u32],
@@ -749,10 +811,18 @@ pub fn draw_aa_segment(
     if min_x > max_x || min_y > max_y {
         return;
     }
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let len = (dx * dx + dy * dy).sqrt();
+    let expand = radius + 1.5;
     for y in min_y..=max_y {
         let row = (y * stride) as usize;
         let fy = y as f32 + 0.5;
-        for x in min_x..=max_x {
+        let (sx0, sx1) = segment_row_x_span(fy, x0, y0, dx, dy, len, expand, min_x, max_x);
+        if sx0 > sx1 {
+            continue;
+        }
+        for x in sx0..=sx1 {
             let fx = x as f32 + 0.5;
             let d = dist_point_to_segment(fx, fy, x0, y0, x1, y1);
             let cov = (radius + 0.5 - d).clamp(0.0, 1.0);
@@ -778,6 +848,206 @@ pub fn draw_aa_disc(
     draw_aa_segment(buf, stride, height, clip, cx, cy, cx, cy, radius, rgb, alpha);
 }
 
+/// 返回非文字标注可能触及的屏幕局部包围盒，用于实时拖拽脏区恢复与局部刷新。
+pub fn annotation_dirty_rect(ann: &Annotation, bounds_w: i32, bounds_h: i32) -> Option<RectI> {
+    match ann {
+        Annotation::Rect {
+            x0,
+            y0,
+            x1,
+            y1,
+            width,
+            ..
+        }
+        | Annotation::Ellipse {
+            x0,
+            y0,
+            x1,
+            y1,
+            width,
+            ..
+        } => {
+            let pad = (*width).max(1) + 4;
+            let lx = (*x0).min(*x1) - pad;
+            let ty = (*y0).min(*y1) - pad;
+            let rx = (*x0).max(*x1) + pad + 1;
+            let by = (*y0).max(*y1) + pad + 1;
+            RectI::new(lx, ty, rx - lx, by - ty).intersect(RectI::new(0, 0, bounds_w, bounds_h))
+        }
+        Annotation::Arrow {
+            x0,
+            y0,
+            x1,
+            y1,
+            width,
+            ..
+        } => {
+            let head_pad = (((*width).max(2) as f32 * 3.6).clamp(11.0, 34.0).ceil() as i32) + 4;
+            let lx = (*x0).min(*x1) - head_pad;
+            let ty = (*y0).min(*y1) - head_pad;
+            let rx = (*x0).max(*x1) + head_pad + 1;
+            let by = (*y0).max(*y1) + head_pad + 1;
+            RectI::new(lx, ty, rx - lx, by - ty).intersect(RectI::new(0, 0, bounds_w, bounds_h))
+        }
+        Annotation::Brush { points, width, .. } => {
+            points_bounds(points, (*width).max(1) + 4, bounds_w, bounds_h)
+        }
+        Annotation::Highlighter { points, width, .. } => {
+            points_bounds(points, (*width).max(2) * 2 + 4, bounds_w, bounds_h)
+        }
+        Annotation::Mosaic {
+            points,
+            radius,
+            block,
+        } => points_bounds(points, *radius + *block + 4, bounds_w, bounds_h),
+        Annotation::Text { .. } => None,
+    }
+}
+
+fn points_bounds(points: &[(i32, i32)], pad: i32, bounds_w: i32, bounds_h: i32) -> Option<RectI> {
+    if points.is_empty() {
+        return None;
+    }
+    let mut min_x = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut min_y = i32::MAX;
+    let mut max_y = i32::MIN;
+    for &(x, y) in points {
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    RectI::new(
+        min_x - pad,
+        min_y - pad,
+        (max_x - min_x) + pad * 2 + 1,
+        (max_y - min_y) + pad * 2 + 1,
+    )
+    .intersect(RectI::new(0, 0, bounds_w, bounds_h))
+}
+
+/// 增量绘制一段画笔笔迹，返回实际修改的局部脏矩形。
+#[allow(clippy::too_many_arguments)]
+pub fn stamp_brush_segment(
+    buf: &mut [u32],
+    stride: i32,
+    height: i32,
+    clip: RectI,
+    p0: (i32, i32),
+    p1: (i32, i32),
+    width: i32,
+    rgb: [u8; 3],
+) -> Option<RectI> {
+    let radius = (width.max(1) as f32) * 0.5;
+    draw_aa_segment(
+        buf,
+        stride,
+        height,
+        clip,
+        p0.0 as f32 + 0.5,
+        p0.1 as f32 + 0.5,
+        p1.0 as f32 + 0.5,
+        p1.1 as f32 + 0.5,
+        radius,
+        rgb,
+        1.0,
+    );
+    let pad = radius.ceil() as i32 + 2;
+    let lx = p0.0.min(p1.0) - pad;
+    let ty = p0.1.min(p1.1) - pad;
+    let rx = p0.0.max(p1.0) + pad + 1;
+    let by = p0.1.max(p1.1) + pad + 1;
+    RectI::new(lx, ty, rx - lx, by - ty).intersect(clip)
+}
+
+/// 增量绘制一段荧光笔：用选区级覆盖率蒙版去重，既 O(1) 极速又避免折线接头叠色变暗。
+#[allow(clippy::too_many_arguments)]
+pub fn stamp_highlighter_segment(
+    buf: &mut [u32],
+    committed_sel: &[u32],
+    hl_mask: &mut [f32],
+    stride: i32,
+    height: i32,
+    sel: RectI,
+    p0: (i32, i32),
+    p1: (i32, i32),
+    width: i32,
+    rgb: [u8; 3],
+) -> Option<RectI> {
+    let sw = sel.w.max(0) as usize;
+    let sh = sel.h.max(0) as usize;
+    if committed_sel.len() < sw * sh || hl_mask.len() < sw * sh {
+        return None;
+    }
+    let radius = (width.max(2) as f32) * 2.0;
+    let pad = radius.ceil() as i32 + 2;
+    let ax = p0.0 as f32 + 0.5;
+    let ay = p0.1 as f32 + 0.5;
+    let bx = p1.0 as f32 + 0.5;
+    let by = p1.1 as f32 + 0.5;
+    let x0 = (ax.min(bx).floor() as i32 - pad).max(sel.x).max(0);
+    let x1 = (ax.max(bx).ceil() as i32 + pad)
+        .min(sel.right() - 1)
+        .min(stride - 1);
+    let y0 = (ay.min(by).floor() as i32 - pad).max(sel.y).max(0);
+    let y1 = (ay.max(by).ceil() as i32 + pad)
+        .min(sel.bottom() - 1)
+        .min(height - 1);
+    if x0 > x1 || y0 > y1 {
+        return None;
+    }
+    let dx = bx - ax;
+    let dy = by - ay;
+    let len = (dx * dx + dy * dy).sqrt();
+    let expand = radius + 1.5;
+    for y in y0..=y1 {
+        let row = (y * stride) as usize;
+        let sel_row = (y - sel.y) as usize * sw;
+        let fy = y as f32 + 0.5;
+        let (sx0, sx1) = segment_row_x_span(fy, ax, ay, dx, dy, len, expand, x0, x1);
+        if sx0 > sx1 {
+            continue;
+        }
+        for x in sx0..=sx1 {
+            let fx = x as f32 + 0.5;
+            let d = dist_point_to_segment(fx, fy, ax, ay, bx, by);
+            let cov = (radius + 0.5 - d).clamp(0.0, 1.0);
+            let s_idx = sel_row + (x - sel.x) as usize;
+            if cov > hl_mask[s_idx] + 0.001 {
+                hl_mask[s_idx] = cov;
+                let mut px = committed_sel[s_idx];
+                blend_highlighter_pixel(&mut px, rgb, cov);
+                buf[row + x as usize] = px;
+            }
+        }
+    }
+    Some(RectI::new(x0, y0, x1 - x0 + 1, y1 - y0 + 1))
+}
+
+/// 增量应用一段马赛克（对齐网格平均色幂等，重复扫过同格结果不变），返回脏矩形。
+#[allow(clippy::too_many_arguments)]
+pub fn stamp_mosaic_segment(
+    buf: &mut [u32],
+    stride: i32,
+    height: i32,
+    clip: RectI,
+    p0: (i32, i32),
+    p1: (i32, i32),
+    radius: i32,
+    block: i32,
+) -> Option<RectI> {
+    let pts = if p0 == p1 { vec![p0] } else { vec![p0, p1] };
+    apply_mosaic_stroke(buf, stride, height, clip, &pts, radius, block);
+    let b = block.max(4);
+    let pad = radius.max(b) + b + 2;
+    let lx = p0.0.min(p1.0) - pad;
+    let ty = p0.1.min(p1.1) - pad;
+    let rx = p0.0.max(p1.0) + pad + 1;
+    let by = p0.1.max(p1.1) + pad + 1;
+    RectI::new(lx, ty, rx - lx, by - ty).intersect(clip)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_rounded_rect_fill(
     buf: &mut [u32],
@@ -801,13 +1071,38 @@ pub fn draw_rounded_rect_fill(
     let cx = rect.x as f32 + hw;
     let cy = rect.y as f32 + hh;
     let r = radius.min(hw).min(hh).max(0.0);
+    let r_ceil = r.ceil() as i32 + 1;
+    let inner_y0 = rect.y + r_ceil;
+    let inner_y1 = rect.bottom() - 1 - r_ceil;
+    let inner_x0 = rect.x + r_ceil;
+    let inner_x1 = rect.right() - 1 - r_ceil;
     let bx = hw - r;
     let by = hh - r;
+    let solid = alpha >= 0.999;
+    let solid_px = rgb_to_bgra(rgb);
 
     for y in min_y..=max_y {
         let row = (y * stride) as usize;
+        if y >= inner_y0 && y <= inner_y1 {
+            if solid {
+                buf[row + min_x as usize..=row + max_x as usize].fill(solid_px);
+            } else {
+                for x in min_x..=max_x {
+                    blend_pixel(&mut buf[row + x as usize], rgb, alpha);
+                }
+            }
+            continue;
+        }
         let dy = ((y as f32 + 0.5) - cy).abs() - by;
         for x in min_x..=max_x {
+            if x >= inner_x0 && x <= inner_x1 {
+                if solid {
+                    buf[row + x as usize] = solid_px;
+                } else {
+                    blend_pixel(&mut buf[row + x as usize], rgb, alpha);
+                }
+                continue;
+            }
             let dx = ((x as f32 + 0.5) - cx).abs() - bx;
             let outside = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt();
             let inside = dx.max(dy).min(0.0);
@@ -848,11 +1143,23 @@ pub fn draw_rounded_rect_stroke(
     let bx = hw - r;
     let by = hh - r;
     let half_t = thickness * 0.5;
+    let skip_x0 = rect.x + pad + (r.ceil() as i32);
+    let skip_x1 = rect.right() - 1 - pad - (r.ceil() as i32);
+    let skip_y0 = rect.y + pad + (r.ceil() as i32);
+    let skip_y1 = rect.bottom() - 1 - pad - (r.ceil() as i32);
 
     for y in min_y..=max_y {
         let row = (y * stride) as usize;
         let dy = ((y as f32 + 0.5) - cy).abs() - by;
-        for x in min_x..=max_x {
+        let in_mid_y = y > skip_y0 && y < skip_y1 && skip_x0 < skip_x1;
+        let mut x = min_x;
+        while x <= max_x {
+            if in_mid_y && x == skip_x0 {
+                x = skip_x1;
+                if x > max_x {
+                    break;
+                }
+            }
             let dx = ((x as f32 + 0.5) - cx).abs() - bx;
             let outside = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt();
             let inside = dx.max(dy).min(0.0);
@@ -861,10 +1168,12 @@ pub fn draw_rounded_rect_stroke(
             if cov > 0.0 {
                 blend_pixel(&mut buf[row + x as usize], rgb, cov * alpha);
             }
+            x += 1;
         }
     }
 }
 
+/// 矩形空心描边：仅填充 4 条边带（O(周长) 而非 O(面积)），大框拖拽快 100 倍以上。
 #[allow(clippy::too_many_arguments)]
 fn draw_rect_outline(
     buf: &mut [u32],
@@ -884,20 +1193,31 @@ fn draw_rect_outline(
     let by = y0.max(y1);
     let w = (rx - lx).max(1);
     let h = (by - ty).max(1);
-    let stroke = width.max(1) as f32;
-    draw_rounded_rect_stroke(
-        buf,
-        stride,
-        height,
-        clip,
-        RectI::new(lx, ty, w, h),
-        (stroke * 0.5).min(4.0),
-        stroke,
-        rgb,
-        1.0,
-    );
+    let t = width.max(1);
+    let half = t / 2;
+    let ox = lx - half;
+    let oy = ty - half;
+    let ow = w + t;
+    let oh = h + t;
+
+    let paint_bar = |buf: &mut [u32], bar: RectI| {
+        let Some(r) = bar.intersect(clip) else {
+            return;
+        };
+        fill_solid(buf, stride, height, r, rgb);
+    };
+
+    if ow <= t * 2 || oh <= t * 2 {
+        paint_bar(buf, RectI::new(ox, oy, ow, oh));
+        return;
+    }
+    paint_bar(buf, RectI::new(ox, oy, ow, t));
+    paint_bar(buf, RectI::new(ox, oy + oh - t, ow, t));
+    paint_bar(buf, RectI::new(ox, oy + t, t, oh - t * 2));
+    paint_bar(buf, RectI::new(ox + ow - t, oy + t, t, oh - t * 2));
 }
 
+/// 椭圆空心描边：按扫描线解析内外边界区间，只算环带像素（O(周长) 而非 O(面积)），同时保留平滑抗锯齿。
 #[allow(clippy::too_many_arguments)]
 fn draw_ellipse_outline(
     buf: &mut [u32],
@@ -936,22 +1256,70 @@ fn draw_ellipse_outline(
 
     let inv_rx2 = 1.0 / (rx * rx);
     let inv_ry2 = 1.0 / (ry * ry);
+    let outer_rx = rx + half_w + 1.5;
+    let outer_ry = ry + half_w + 1.5;
+    let inner_rx = (rx - half_w - 1.5).max(0.0);
+    let inner_ry = (ry - half_w - 1.5).max(0.0);
 
     for y in min_y..=max_y {
         let row = (y * stride) as usize;
         let dy = (y as f32 + 0.5) - cy;
+        let out_norm = dy / outer_ry;
+        if out_norm.abs() >= 1.0 {
+            continue;
+        }
+        let span_out = outer_rx * (1.0 - out_norm * out_norm).sqrt();
+        let ox0 = ((cx - span_out).floor() as i32).max(min_x);
+        let ox1 = ((cx + span_out).ceil() as i32).min(max_x);
+        if ox0 > ox1 {
+            continue;
+        }
+
         let dy_term = dy * dy * inv_ry2;
         let gy = 2.0 * dy * inv_ry2;
-        for x in min_x..=max_x {
-            let dx = (x as f32 + 0.5) - cx;
-            let f = dx * dx * inv_rx2 + dy_term;
-            let gx = 2.0 * dx * inv_rx2;
-            let grad = (gx * gx + gy * gy).sqrt().max(1e-5);
-            let approx_dist = (f - 1.0).abs() / grad;
-            let cov = (half_w + 0.5 - approx_dist).clamp(0.0, 1.0);
-            if cov > 0.0 {
-                blend_pixel(&mut buf[row + x as usize], rgb, cov);
+
+        let hole = if inner_rx > 1.0 && inner_ry > 1.0 {
+            let in_norm = dy / inner_ry;
+            if in_norm.abs() < 1.0 {
+                let span_in = inner_rx * (1.0 - in_norm * in_norm).sqrt();
+                let ix0 = (cx - span_in).ceil() as i32;
+                let ix1 = (cx + span_in).floor() as i32;
+                if ix0 <= ix1 {
+                    Some((ix0, ix1))
+                } else {
+                    None
+                }
+            } else {
+                None
             }
+        } else {
+            None
+        };
+
+        let mut paint_span = |sx0: i32, sx1: i32| {
+            let a = sx0.max(min_x);
+            let b = sx1.min(max_x);
+            if a > b {
+                return;
+            }
+            for x in a..=b {
+                let dx = (x as f32 + 0.5) - cx;
+                let f = dx * dx * inv_rx2 + dy_term;
+                let gx = 2.0 * dx * inv_rx2;
+                let grad = (gx * gx + gy * gy).sqrt().max(1e-5);
+                let approx_dist = (f - 1.0).abs() / grad;
+                let cov = (half_w + 0.5 - approx_dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    blend_pixel(&mut buf[row + x as usize], rgb, cov);
+                }
+            }
+        };
+
+        if let Some((ix0, ix1)) = hole {
+            paint_span(ox0, ix0);
+            paint_span(ix1, ox1);
+        } else {
+            paint_span(ox0, ox1);
         }
     }
 }
@@ -1153,10 +1521,18 @@ fn draw_highlighter_stroke(
         let sx1 = (ax.max(bx).ceil() as i32 + pad).min(x1);
         let sy0 = (ay.min(by).floor() as i32 - pad).max(y0);
         let sy1 = (ay.max(by).ceil() as i32 + pad).min(y1);
+        let dx = bx - ax;
+        let dy = by - ay;
+        let len = (dx * dx + dy * dy).sqrt();
+        let expand = radius + 1.5;
         for y in sy0..=sy1 {
             let my = (y - y0) as usize * mw;
             let fy = y as f32 + 0.5;
-            for x in sx0..=sx1 {
+            let (rx0, rx1) = segment_row_x_span(fy, ax, ay, dx, dy, len, expand, sx0, sx1);
+            if rx0 > rx1 {
+                continue;
+            }
+            for x in rx0..=rx1 {
                 let fx = x as f32 + 0.5;
                 let d = dist_point_to_segment(fx, fy, ax, ay, bx, by);
                 let cov = (radius + 0.5 - d).clamp(0.0, 1.0);
@@ -1709,9 +2085,10 @@ fn draw_confirm_icon(
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_handle_drag, button_tooltip, compute_toolbar, dim_buffer, draw_selection_chrome,
-        draw_toolbar, hit_handle, render_non_text_annotation, rgb_to_bgra, Annotation, CanvasState,
-        DragHandle, MonitorBox, RectI, Tool, ToolbarAction, PALETTE,
+        annotation_dirty_rect, apply_handle_drag, button_tooltip, compute_toolbar, dim_buffer,
+        draw_selection_chrome, draw_toolbar, hit_handle, render_non_text_annotation, rgb_to_bgra,
+        stamp_brush_segment, stamp_highlighter_segment, stamp_mosaic_segment, Annotation,
+        CanvasState, DragHandle, MonitorBox, RectI, Tool, ToolbarAction, PALETTE,
     };
 
     #[test]
@@ -1927,5 +2304,205 @@ mod tests {
         draw_toolbar(&mut ui, 800, 600, &tb, Tool::Brush, 0, 1, true, false, Some(ToolbarAction::Confirm));
         assert_eq!(button_tooltip(ToolbarAction::Tool(Tool::Brush), false), "画笔");
         assert_eq!(button_tooltip(ToolbarAction::Tool(Tool::Brush), true), "Brush");
+    }
+
+    #[test]
+    fn rect_subtract_partitions_exact_difference() {
+        let cases = [
+            // 不相交
+            (RectI::new(10, 10, 20, 20), RectI::new(40, 40, 10, 10)),
+            // 完全覆盖
+            (RectI::new(15, 15, 10, 10), RectI::new(10, 10, 30, 30)),
+            // 内部挖洞（4 条边带）
+            (RectI::new(5, 5, 40, 40), RectI::new(15, 15, 20, 20)),
+            // 右下角部分重叠（2 条边带）
+            (RectI::new(5, 5, 30, 30), RectI::new(20, 20, 30, 30)),
+            // 仅向左扩边（1 条边带）
+            (RectI::new(10, 10, 30, 20), RectI::new(18, 10, 22, 20)),
+        ];
+        for (a, b) in cases {
+            let strips = a.subtract(b);
+            for y in 0..60 {
+                for x in 0..60 {
+                    let expected = a.contains(x, y) && !b.contains(x, y);
+                    let hit_count = strips.iter().filter(|r| r.contains(x, y)).count();
+                    assert_eq!(
+                        hit_count,
+                        usize::from(expected),
+                        "pixel ({x},{y}) mismatch for a={a:?}, b={b:?}, strips={strips:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn incremental_stroke_stamps_match_full_render_and_stay_within_dirty_rect() {
+        let w = 120;
+        let h = 120;
+        let sel = RectI::new(10, 10, 100, 100);
+        let white = rgb_to_bgra([255, 255, 255]);
+
+        // 1. 增量画笔每段修改严格落在返回脏矩形内，且斜线中点着色
+        let mut brush_buf = vec![white; (w * h) as usize];
+        let dirty1 = stamp_brush_segment(
+            &mut brush_buf,
+            w,
+            h,
+            sel,
+            (20, 20),
+            (85, 90),
+            4,
+            PALETTE[0],
+        )
+        .expect("brush dirty rect");
+        assert_eq!(brush_buf[(55 * w + 52) as usize], rgb_to_bgra(PALETTE[0]));
+        for y in 0..h {
+            for x in 0..w {
+                if brush_buf[(y * w + x) as usize] != white {
+                    assert!(dirty1.contains(x, y), "brush leaked outside dirty rect at ({x},{y})");
+                }
+            }
+        }
+
+        // 2. 增量荧光笔来回重叠绘制不叠色变暗，与整笔渲染像素完全一致
+        let pts = [(25, 40), (80, 40), (50, 40), (80, 75)];
+        let committed_sel = vec![white; (sel.w * sel.h) as usize];
+        let mut hl_mask = vec![0.0f32; (sel.w * sel.h) as usize];
+        let mut inc_hl = vec![white; (w * h) as usize];
+        let mut total_dirty: Option<RectI> = None;
+        for pair in pts.windows(2) {
+            if let Some(d) = stamp_highlighter_segment(
+                &mut inc_hl,
+                &committed_sel,
+                &mut hl_mask,
+                w,
+                h,
+                sel,
+                pair[0],
+                pair[1],
+                4,
+                PALETTE[1],
+            ) {
+                total_dirty = Some(total_dirty.map_or(d, |a| a.union(d)));
+            }
+        }
+        let mut full_hl = vec![white; (w * h) as usize];
+        render_non_text_annotation(
+            &mut full_hl,
+            w,
+            h,
+            sel,
+            &Annotation::Highlighter {
+                points: pts.to_vec(),
+                color: PALETTE[1],
+                width: 4,
+            },
+        );
+        assert_eq!(inc_hl, full_hl);
+        let hl_dirty = total_dirty.expect("highlighter dirty rect");
+        for y in 0..h {
+            for x in 0..w {
+                if inc_hl[(y * w + x) as usize] != white {
+                    assert!(hl_dirty.contains(x, y));
+                }
+            }
+        }
+
+        // 3. 增量马赛克重复扫过同一网格保持幂等
+        let mut mos = vec![0u32; (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let c = if (x + y) % 2 == 0 { [240, 240, 240] } else { [20, 20, 20] };
+                mos[(y * w + x) as usize] = rgb_to_bgra(c);
+            }
+        }
+        let d_mos = stamp_mosaic_segment(&mut mos, w, h, sel, (30, 30), (70, 50), 12, 8)
+            .expect("mosaic dirty rect");
+        assert!(d_mos.w > 0 && d_mos.h > 0);
+        let after_first = mos.clone();
+        let _ = stamp_mosaic_segment(&mut mos, w, h, sel, (30, 30), (70, 50), 12, 8);
+        assert_eq!(mos, after_first);
+    }
+
+    #[test]
+    fn fast_shape_outlines_keep_interior_clean_and_respect_dirty_rect() {
+        let w = 140;
+        let h = 120;
+        let sel = RectI::new(10, 10, 120, 100);
+        let white = rgb_to_bgra([255, 255, 255]);
+
+        // 矩形空心描边：内部中心保持白底，四条边着色，脏矩形完整覆盖修改区域
+        let rect_ann = Annotation::Rect {
+            x0: 25,
+            y0: 20,
+            x1: 105,
+            y1: 90,
+            color: PALETTE[3],
+            width: 4,
+        };
+        let mut rect_buf = vec![white; (w * h) as usize];
+        render_non_text_annotation(&mut rect_buf, w, h, sel, &rect_ann);
+        assert_eq!(rect_buf[(55 * w + 65) as usize], white);
+        assert_eq!(rect_buf[(20 * w + 65) as usize], rgb_to_bgra(PALETTE[3]));
+        assert_eq!(rect_buf[(90 * w + 65) as usize], rgb_to_bgra(PALETTE[3]));
+        assert_eq!(rect_buf[(55 * w + 25) as usize], rgb_to_bgra(PALETTE[3]));
+        assert_eq!(rect_buf[(55 * w + 105) as usize], rgb_to_bgra(PALETTE[3]));
+        let rect_dirty = annotation_dirty_rect(&rect_ann, w, h).unwrap();
+        for y in 0..h {
+            for x in 0..w {
+                if rect_buf[(y * w + x) as usize] != white {
+                    assert!(rect_dirty.contains(x, y));
+                }
+            }
+        }
+
+        // 椭圆扫描线环带描边：内部中心保持白底，上下左右顶点着色，脏矩形完整覆盖
+        let ellipse_ann = Annotation::Ellipse {
+            x0: 25,
+            y0: 20,
+            x1: 105,
+            y1: 90,
+            color: PALETTE[2],
+            width: 4,
+        };
+        let mut ell_buf = vec![white; (w * h) as usize];
+        render_non_text_annotation(&mut ell_buf, w, h, sel, &ellipse_ann);
+        assert_eq!(ell_buf[(55 * w + 65) as usize], white);
+        assert_ne!(ell_buf[(20 * w + 65) as usize], white);
+        assert_ne!(ell_buf[(90 * w + 65) as usize], white);
+        assert_ne!(ell_buf[(55 * w + 25) as usize], white);
+        assert_ne!(ell_buf[(55 * w + 105) as usize], white);
+        let ell_dirty = annotation_dirty_rect(&ellipse_ann, w, h).unwrap();
+        for y in 0..h {
+            for x in 0..w {
+                if ell_buf[(y * w + x) as usize] != white {
+                    assert!(ell_dirty.contains(x, y));
+                }
+            }
+        }
+
+        // 斜向箭头：杆身中点与箭头尖端着色，远离斜线的角落保持干净，脏矩形完整覆盖
+        let arrow_ann = Annotation::Arrow {
+            x0: 20,
+            y0: 20,
+            x1: 110,
+            y1: 95,
+            color: PALETTE[0],
+            width: 4,
+        };
+        let mut arrow_buf = vec![white; (w * h) as usize];
+        render_non_text_annotation(&mut arrow_buf, w, h, sel, &arrow_ann);
+        assert_ne!(arrow_buf[(57 * w + 65) as usize], white);
+        assert_ne!(arrow_buf[(94 * w + 109) as usize], white);
+        assert_eq!(arrow_buf[(95 * w + 20) as usize], white);
+        let arrow_dirty = annotation_dirty_rect(&arrow_ann, w, h).unwrap();
+        for y in 0..h {
+            for x in 0..w {
+                if arrow_buf[(y * w + x) as usize] != white {
+                    assert!(arrow_dirty.contains(x, y));
+                }
+            }
+        }
     }
 }
