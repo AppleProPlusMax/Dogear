@@ -162,7 +162,7 @@ struct EditorState {
     prev_select: Option<SelectFrameState>,
     prev_adjust: Option<AdjustFrameState>,
     prev_live_dirty: Option<RectI>,
-    live_hl_mask: Vec<f32>,
+    live_stroke_mask: Vec<f32>,
     text_box: Option<TextBoxState>,
     result: Option<CapturedImage>,
 }
@@ -422,7 +422,7 @@ unsafe fn select_and_edit(
             prev_select: None,
             prev_adjust: None,
             prev_live_dirty: None,
-            live_hl_mask: Vec::new(),
+            live_stroke_mask: Vec::new(),
             text_box: None,
             result: None,
         }),
@@ -747,8 +747,100 @@ impl Overlay {
         }
     }
 
+    /// 补画与选区重叠的悬浮条前，先还原其背后的干净底图与当前实时标注，
+    /// 避免半透明阴影和工具栏底板在连续拖拽帧里越叠越黑。
+    fn restore_toolbar_bg(&self, st: &EditorState, sel: RectI, rect: RectI) {
+        let mut touched_outside = false;
+        for outside in rect.subtract(sel) {
+            self.copy_rect_from_dim(outside);
+            touched_outside = true;
+        }
+        if touched_outside {
+            let scale = self.current_scale(sel);
+            self.with_back_buf(|buf| {
+                capture_draw::draw_selection_chrome(
+                    buf,
+                    self.width,
+                    self.height,
+                    sel,
+                    scale,
+                    false,
+                );
+            });
+        }
+        let Some(inside) = rect.intersect(sel) else {
+            return;
+        };
+        match &st.active_op {
+            ActiveOp::Drawing(Annotation::Brush {
+                points,
+                color,
+                width,
+            }) => {
+                let style = capture_draw::StrokeStyle::Brush {
+                    color: *color,
+                    width: *width,
+                };
+                self.with_back_buf(|buf| {
+                    let _ = capture_draw::restore_stroke_mask_rect(
+                        buf,
+                        &st.committed_sel,
+                        &st.live_stroke_mask,
+                        self.width,
+                        self.height,
+                        sel,
+                        inside,
+                        points,
+                        style,
+                    );
+                });
+            }
+            ActiveOp::Drawing(Annotation::Highlighter {
+                points,
+                color,
+                width,
+            }) => {
+                let style = capture_draw::StrokeStyle::Highlighter {
+                    color: *color,
+                    width: *width,
+                };
+                self.with_back_buf(|buf| {
+                    let _ = capture_draw::restore_stroke_mask_rect(
+                        buf,
+                        &st.committed_sel,
+                        &st.live_stroke_mask,
+                        self.width,
+                        self.height,
+                        sel,
+                        inside,
+                        points,
+                        style,
+                    );
+                });
+            }
+            ActiveOp::Drawing(Annotation::Mosaic { .. }) => {
+                // 马赛克已在 stamp 前按整块选区对齐还原过对应工具栏区域，这里避免按子矩形裁剪破坏网格对齐。
+            }
+            ActiveOp::Drawing(live) => {
+                self.restore_sel_subrect(sel, inside, &st.committed_sel);
+                self.with_back_buf(|buf| {
+                    capture_draw::render_non_text_annotation(
+                        buf,
+                        self.width,
+                        self.height,
+                        inside,
+                        live,
+                    );
+                });
+            }
+            _ => {
+                self.restore_sel_subrect(sel, inside, &st.committed_sel);
+            }
+        }
+    }
+
     /// 仅当本次绘制的局部脏区实际碰到主工具栏、次级条或尺寸徽章（全屏选区等叠加场景）时才补画，
-    /// 避免普通选区拖拽时错误把 `size_badge..main_bar` 整个跨度当成重叠并每帧重画工具栏。
+    /// 且按栏位分别还原背景后单次绘制，避免阴影与徽章文字反复叠画变黑。
     fn redraw_overlapping_toolbar_parts(
         &self,
         st: &EditorState,
@@ -771,8 +863,12 @@ impl Overlay {
         let hits_badge = badge_exp.intersect(dirty).is_some();
 
         if hits_bars {
+            self.restore_toolbar_bg(st, sel, main_exp);
+            if let Some(sub) = sub_exp {
+                self.restore_toolbar_bg(st, sel, sub);
+            }
             self.with_back_buf(|buf| {
-                capture_draw::draw_toolbar(
+                capture_draw::draw_toolbar_bars(
                     buf,
                     self.width,
                     self.height,
@@ -785,21 +881,13 @@ impl Overlay {
                     None,
                 );
             });
-            unsafe {
-                self.draw_badge_text_cached(
-                    layout.size_badge,
-                    &format!("{} × {}", sel.w, sel.h),
-                    layout.scale,
-                );
-            }
             out = out.union(main_exp);
             if let Some(sub) = sub_exp {
                 out = out.union(sub);
             }
-            if hits_badge || badge_exp.intersect(sel).is_some() {
-                out = out.union(badge_exp);
-            }
-        } else if hits_badge {
+        }
+        if hits_badge {
+            self.restore_toolbar_bg(st, sel, badge_exp);
             self.draw_size_badge(layout.size_badge, sel, layout.scale);
             out = out.union(badge_exp);
         }
@@ -831,7 +919,7 @@ impl Overlay {
             st.prev_select = None;
             st.prev_adjust = None;
             st.prev_live_dirty = None;
-            st.live_hl_mask.clear();
+            st.live_stroke_mask.clear();
             self.with_back_buf(|buf| buf.copy_from_slice(&self.dim_pixels));
 
             match st.phase {
@@ -1140,11 +1228,8 @@ impl Overlay {
         Self::present_rect(hwnd, dirty);
     }
 
-    /// 画笔 / 荧光笔 / 马赛克增量绘制热路径：只光栅化新增线段，O(1) 更新并同步局部刷新。
-    fn render_live_stroke_segments(&self, hwnd: HWND, seg_pts: &[(i32, i32)]) {
-        if seg_pts.len() < 2 {
-            return;
-        }
+    /// 画笔 / 荧光笔增量光滑曲线热路径：中点二次贝塞尔 + 选区级覆盖率蒙版单次混合，消除接头锯齿。
+    fn render_live_smooth_stroke(&self, hwnd: HWND, old_len: usize) {
         let dirty = {
             let Ok(mut st) = self.state.try_borrow_mut() else {
                 return;
@@ -1152,120 +1237,130 @@ impl Overlay {
             let Some(sel) = st.selection else {
                 return;
             };
-            #[derive(Clone, Copy)]
-            enum StrokeSpec {
-                Brush { color: [u8; 3], width: i32 },
-                Highlighter { color: [u8; 3], width: i32 },
-                Mosaic { radius: i32, block: i32 },
-            }
-            let spec = match st.active_op {
-                ActiveOp::Drawing(Annotation::Brush { color, width, .. }) => {
-                    StrokeSpec::Brush { color, width }
-                }
-                ActiveOp::Drawing(Annotation::Highlighter { color, width, .. }) => {
-                    StrokeSpec::Highlighter { color, width }
-                }
-                ActiveOp::Drawing(Annotation::Mosaic { radius, block, .. }) => {
-                    StrokeSpec::Mosaic { radius, block }
-                }
-                _ => return,
+            let prev_tail = st.prev_live_dirty;
+            let st_ref: &mut EditorState = &mut st;
+            let (style, points): (capture_draw::StrokeStyle, &[(i32, i32)]) =
+                match &st_ref.active_op {
+                    ActiveOp::Drawing(Annotation::Brush {
+                        points,
+                        color,
+                        width,
+                    }) => (
+                        capture_draw::StrokeStyle::Brush {
+                            color: *color,
+                            width: *width,
+                        },
+                        points.as_slice(),
+                    ),
+                    ActiveOp::Drawing(Annotation::Highlighter {
+                        points,
+                        color,
+                        width,
+                    }) => (
+                        capture_draw::StrokeStyle::Highlighter {
+                            color: *color,
+                            width: *width,
+                        },
+                        points.as_slice(),
+                    ),
+                    _ => return,
+                };
+            let committed = &st_ref.committed_sel;
+            let mask = &mut st_ref.live_stroke_mask;
+            let Some((frame_dirty, next_tail)) = self.with_back_buf(|buf| {
+                capture_draw::stamp_stroke_incremental(
+                    buf,
+                    committed,
+                    mask,
+                    self.width,
+                    self.height,
+                    sel,
+                    points,
+                    old_len,
+                    prev_tail,
+                    style,
+                )
+            }) else {
+                return;
+            };
+            st_ref.prev_live_dirty = next_tail;
+            frame_dirty.map(|d| self.redraw_overlapping_toolbar_parts(st_ref, sel, d))
+        };
+        if let Some(r) = dirty {
+            Self::present_rect(hwnd, Some(r));
+        }
+    }
+
+    /// 马赛克增量绘制热路径：只更新新增笔刷触及的网格块，并避开全屏叠加工具栏像素。
+    fn render_live_mosaic_segments(&self, hwnd: HWND, seg_pts: &[(i32, i32)]) {
+        if seg_pts.len() < 2 {
+            return;
+        }
+        let dirty = {
+            let Ok(st) = self.state.try_borrow() else {
+                return;
+            };
+            let Some(sel) = st.selection else {
+                return;
+            };
+            let ActiveOp::Drawing(Annotation::Mosaic { radius, block, .. }) = st.active_op else {
+                return;
             };
 
-            // 全屏选区马赛克若贴近叠加工具栏，先把工具栏覆盖像素还原成 committed_sel，避免把黑灰工具栏平均进马赛克。
-            if let StrokeSpec::Mosaic { radius, block } = spec {
-                let mut min_x = i32::MAX;
-                let mut max_x = i32::MIN;
-                let mut min_y = i32::MAX;
-                let mut max_y = i32::MIN;
-                for &(x, y) in seg_pts {
-                    min_x = min_x.min(x);
-                    max_x = max_x.max(x);
-                    min_y = min_y.min(y);
-                    max_y = max_y.max(y);
-                }
-                let pad = radius.max(block) + block + 2;
-                let seg_box = RectI::new(
-                    min_x - pad,
-                    min_y - pad,
-                    (max_x - min_x) + pad * 2 + 1,
-                    (max_y - min_y) + pad * 2 + 1,
-                );
-                if let Some(ref layout) = st.toolbar {
-                    let bars = [
-                        Some(layout.main_bar.expand(3, self.width, self.height)),
-                        layout.sub_bar.map(|r| r.expand(3, self.width, self.height)),
-                        Some(layout.size_badge.expand(3, self.width, self.height)),
-                    ];
-                    for bar in bars.into_iter().flatten() {
-                        if seg_box.intersect(bar).is_some() {
-                            self.restore_sel_subrect(sel, bar, &st.committed_sel);
-                        }
+            let mut min_x = i32::MAX;
+            let mut max_x = i32::MIN;
+            let mut min_y = i32::MAX;
+            let mut max_y = i32::MIN;
+            for &(x, y) in seg_pts {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+            let pad = radius.max(block) + block + 2;
+            let seg_box = RectI::new(
+                min_x - pad,
+                min_y - pad,
+                (max_x - min_x) + pad * 2 + 1,
+                (max_y - min_y) + pad * 2 + 1,
+            );
+            if let Some(ref layout) = st.toolbar {
+                let bar_pad = (4.0 * layout.scale).ceil() as i32 + 2;
+                let main_exp = layout.main_bar.expand(bar_pad, self.width, self.height);
+                let sub_exp = layout
+                    .sub_bar
+                    .map(|r| r.expand(bar_pad, self.width, self.height));
+                let badge_exp = layout.size_badge.expand(3, self.width, self.height);
+                let hits_bars = seg_box.intersect(main_exp).is_some()
+                    || sub_exp.is_some_and(|sub| seg_box.intersect(sub).is_some());
+                if hits_bars {
+                    self.restore_sel_subrect(sel, main_exp, &st.committed_sel);
+                    if let Some(sub) = sub_exp {
+                        self.restore_sel_subrect(sel, sub, &st.committed_sel);
                     }
+                }
+                if seg_box.intersect(badge_exp).is_some() {
+                    self.restore_sel_subrect(sel, badge_exp, &st.committed_sel);
                 }
             }
 
             let mut acc_dirty: Option<RectI> = None;
-            match spec {
-                StrokeSpec::Brush { color, width } => {
-                    self.with_back_buf(|buf| {
-                        for pair in seg_pts.windows(2) {
-                            if let Some(d) = capture_draw::stamp_brush_segment(
-                                buf,
-                                self.width,
-                                self.height,
-                                sel,
-                                pair[0],
-                                pair[1],
-                                width,
-                                color,
-                            ) {
-                                acc_dirty = Some(acc_dirty.map_or(d, |a| a.union(d)));
-                            }
-                        }
-                    });
+            self.with_back_buf(|buf| {
+                for pair in seg_pts.windows(2) {
+                    if let Some(d) = capture_draw::stamp_mosaic_segment(
+                        buf,
+                        self.width,
+                        self.height,
+                        sel,
+                        pair[0],
+                        pair[1],
+                        radius,
+                        block,
+                    ) {
+                        acc_dirty = Some(acc_dirty.map_or(d, |a| a.union(d)));
+                    }
                 }
-                StrokeSpec::Highlighter { color, width } => {
-                    let st_ref: &mut EditorState = &mut st;
-                    let committed = &st_ref.committed_sel;
-                    let hl_mask = &mut st_ref.live_hl_mask;
-                    self.with_back_buf(|buf| {
-                        for pair in seg_pts.windows(2) {
-                            if let Some(d) = capture_draw::stamp_highlighter_segment(
-                                buf,
-                                committed,
-                                hl_mask,
-                                self.width,
-                                self.height,
-                                sel,
-                                pair[0],
-                                pair[1],
-                                width,
-                                color,
-                            ) {
-                                acc_dirty = Some(acc_dirty.map_or(d, |a| a.union(d)));
-                            }
-                        }
-                    });
-                }
-                StrokeSpec::Mosaic { radius, block } => {
-                    self.with_back_buf(|buf| {
-                        for pair in seg_pts.windows(2) {
-                            if let Some(d) = capture_draw::stamp_mosaic_segment(
-                                buf,
-                                self.width,
-                                self.height,
-                                sel,
-                                pair[0],
-                                pair[1],
-                                radius,
-                                block,
-                            ) {
-                                acc_dirty = Some(acc_dirty.map_or(d, |a| a.union(d)));
-                            }
-                        }
-                    });
-                }
-            }
+            });
             acc_dirty.map(|d| self.redraw_overlapping_toolbar_parts(&st, sel, d))
         };
         if let Some(r) = dirty {
@@ -1965,7 +2060,7 @@ unsafe extern "system" fn wnd_proc(
                         if matches!(st.active_op, ActiveOp::Drawing(_)) {
                             st.active_op = ActiveOp::None;
                             st.prev_live_dirty = None;
-                            st.live_hl_mask.clear();
+                            st.live_stroke_mask.clear();
                             true
                         } else {
                             false
@@ -2018,7 +2113,7 @@ unsafe extern "system" fn wnd_proc(
                     if matches!(st.active_op, ActiveOp::Drawing(_)) {
                         st.active_op = ActiveOp::None;
                         st.prev_live_dirty = None;
-                        st.live_hl_mask.clear();
+                        st.live_stroke_mask.clear();
                         true
                     } else {
                         false
@@ -2102,7 +2197,7 @@ unsafe extern "system" fn wnd_proc(
                     return LRESULT(0);
                 }
 
-                let (tool, sel, color, size_idx, needs_commit) = {
+                let (tool, sel, color, size_idx, needs_commit, had_hover) = {
                     let Ok(st) = overlay.state.try_borrow() else {
                         return LRESULT(0);
                     };
@@ -2115,6 +2210,7 @@ unsafe extern "system" fn wnd_proc(
                         PALETTE[st.color_idx],
                         st.size_idx,
                         needs,
+                        st.hovered.is_some(),
                     )
                 };
                 let Some(sel) = sel else {
@@ -2149,11 +2245,19 @@ unsafe extern "system" fn wnd_proc(
                 if needs_commit {
                     overlay.rebuild_committed();
                 }
+                // 若此前鼠标刚从悬停出 Tooltip 的按钮快速移入选区并点击，先清掉残留气泡再开始局部增量绘制。
+                if had_hover {
+                    if let Ok(mut st) = overlay.state.try_borrow_mut() {
+                        st.hovered = None;
+                    }
+                    overlay.render_full(hwnd);
+                }
 
                 let stroke = (STROKE_PRESETS[size_idx] as f32 * scale).round().max(1.0) as i32;
                 let block = (MOSAIC_BLOCK_PRESETS[size_idx] as f32 * scale).round().max(4.0) as i32;
                 let mosaic_r = (block as f32 * 1.45).round() as i32;
-                let is_stroke = matches!(tool, Tool::Brush | Tool::Highlighter | Tool::Mosaic);
+                let is_smooth_stroke = matches!(tool, Tool::Brush | Tool::Highlighter);
+                let is_mosaic = tool == Tool::Mosaic;
                 let live = match tool {
                     Tool::Brush => Annotation::Brush {
                         points: vec![(px, py)],
@@ -2199,16 +2303,20 @@ unsafe extern "system" fn wnd_proc(
                 if let Ok(mut st) = overlay.state.try_borrow_mut() {
                     st.hovered = None;
                     st.prev_live_dirty = None;
-                    if tool == Tool::Highlighter {
-                        st.live_hl_mask = vec![0.0; (sel.w as usize) * (sel.h as usize)];
+                    if is_smooth_stroke {
+                        let needed = (sel.w as usize) * (sel.h as usize);
+                        st.live_stroke_mask.clear();
+                        st.live_stroke_mask.resize(needed, 0.0);
                     } else {
-                        st.live_hl_mask.clear();
+                        st.live_stroke_mask.clear();
                     }
                     st.active_op = ActiveOp::Drawing(live);
                 }
                 let _ = SetCapture(hwnd);
-                if is_stroke {
-                    overlay.render_live_stroke_segments(hwnd, &[(px, py), (px, py)]);
+                if is_smooth_stroke {
+                    overlay.render_live_smooth_stroke(hwnd, 0);
+                } else if is_mosaic {
+                    overlay.render_live_mosaic_segments(hwnd, &[(px, py), (px, py)]);
                 } else {
                     overlay.render_live_shape_fast(hwnd);
                 }
@@ -2241,7 +2349,8 @@ unsafe extern "system" fn wnd_proc(
                 None,
                 SelectingFast,
                 AdjustingFast,
-                LiveStroke(Vec<(i32, i32)>),
+                LiveSmoothStroke(usize),
+                LiveMosaic(Vec<(i32, i32)>),
                 LiveShape,
                 FullRender,
             }
@@ -2284,8 +2393,29 @@ unsafe extern "system" fn wnd_proc(
                                     let max_y = (sel.bottom() - 1).max(sel.y);
                                     match ann {
                                         Annotation::Brush { points, .. }
-                                        | Annotation::Highlighter { points, .. }
-                                        | Annotation::Mosaic { points, .. } => {
+                                        | Annotation::Highlighter { points, .. } => {
+                                            let scale = overlay.current_scale(sel);
+                                            let old_len = points.len();
+                                            for &(mx, my) in &move_pts {
+                                                let cx = mx.clamp(sel.x, max_x);
+                                                let cy = my.clamp(sel.y, max_y);
+                                                if points.last().is_none_or(|&prev| {
+                                                    capture_draw::should_append_stroke_point(
+                                                        prev,
+                                                        (cx, cy),
+                                                        scale,
+                                                    )
+                                                }) {
+                                                    points.push((cx, cy));
+                                                }
+                                            }
+                                            if points.len() > old_len {
+                                                Some(MoveAction::LiveSmoothStroke(old_len))
+                                            } else {
+                                                Some(MoveAction::None)
+                                            }
+                                        }
+                                        Annotation::Mosaic { points, .. } => {
                                             let mut seg_pts =
                                                 Vec::with_capacity(move_pts.len() + 1);
                                             if let Some(&prev) = points.last() {
@@ -2300,7 +2430,7 @@ unsafe extern "system" fn wnd_proc(
                                                 }
                                             }
                                             if seg_pts.len() >= 2 {
-                                                Some(MoveAction::LiveStroke(seg_pts))
+                                                Some(MoveAction::LiveMosaic(seg_pts))
                                             } else {
                                                 Some(MoveAction::None)
                                             }
@@ -2350,8 +2480,11 @@ unsafe extern "system" fn wnd_proc(
             match action {
                 MoveAction::SelectingFast => overlay.render_selecting_fast(hwnd),
                 MoveAction::AdjustingFast => overlay.render_adjusting_fast(hwnd),
-                MoveAction::LiveStroke(seg_pts) => {
-                    overlay.render_live_stroke_segments(hwnd, &seg_pts);
+                MoveAction::LiveSmoothStroke(old_len) => {
+                    overlay.render_live_smooth_stroke(hwnd, old_len);
+                }
+                MoveAction::LiveMosaic(seg_pts) => {
+                    overlay.render_live_mosaic_segments(hwnd, &seg_pts);
                 }
                 MoveAction::LiveShape => overlay.render_live_shape_fast(hwnd),
                 MoveAction::FullRender => overlay.render_full(hwnd),
@@ -2385,7 +2518,7 @@ unsafe extern "system" fn wnd_proc(
                     Phase::Editing => {
                         let op = std::mem::replace(&mut st.active_op, ActiveOp::None);
                         st.prev_live_dirty = None;
-                        st.live_hl_mask.clear();
+                        st.live_stroke_mask.clear();
                         match op {
                             ActiveOp::Adjusting { .. } => UpAction::RebuildAndRender,
                             ActiveOp::Drawing(mut ann) => {
@@ -2452,7 +2585,7 @@ unsafe extern "system" fn wnd_proc(
                 .map(|mut st| {
                     st.prev_select = None;
                     st.prev_live_dirty = None;
-                    st.live_hl_mask.clear();
+                    st.live_stroke_mask.clear();
                     if matches!(st.phase, Phase::Selecting { .. }) {
                         st.phase = Phase::Idle;
                         true

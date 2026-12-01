@@ -703,6 +703,21 @@ pub fn dim_buffer(base: &[u32]) -> Vec<u32> {
     out
 }
 
+/// 1.25px 宽三次 Hermite smoothstep 抗锯齿滤波核，消除 1px 线性截断带来的边缘“串珠感”。
+const AA_FEATHER: f32 = 1.25;
+
+#[inline]
+fn aa_coverage(dist: f32, radius: f32) -> f32 {
+    let t = ((radius + AA_FEATHER * 0.5 - dist) / AA_FEATHER).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+fn aa_signed_coverage(signed_inside: f32) -> f32 {
+    let t = ((signed_inside + AA_FEATHER * 0.5) / AA_FEATHER).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 #[inline]
 pub fn blend_pixel(dst: &mut u32, rgb: [u8; 3], alpha: f32) {
     if alpha <= 0.001 {
@@ -720,6 +735,39 @@ pub fn blend_pixel(dst: &mut u32, rgb: [u8; 3], alpha: f32) {
     let ob = (rgb[2] as f32 * a + db * inv).round().clamp(0.0, 255.0) as u32;
     let og = (rgb[1] as f32 * a + dg * inv).round().clamp(0.0, 255.0) as u32;
     let or = (rgb[0] as f32 * a + dr * inv).round().clamp(0.0, 255.0) as u32;
+    *dst = ob | (og << 8) | (or << 16) | 0xFF00_0000;
+}
+
+/// 光学近似 Gamma 2.0 混合：让抗锯齿边缘在亮底与暗底上都呈现接近矢量渲染的均匀过渡。
+#[inline]
+fn blend_pixel_gamma(dst: &mut u32, rgb: [u8; 3], alpha: f32) {
+    if alpha <= 0.001 {
+        return;
+    }
+    if alpha >= 0.999 {
+        *dst = rgb_to_bgra(rgb);
+        return;
+    }
+    let a = alpha.clamp(0.0, 1.0);
+    let inv = 1.0 - a;
+    let db = (*dst & 0xFF) as f32;
+    let dg = ((*dst >> 8) & 0xFF) as f32;
+    let dr = ((*dst >> 16) & 0xFF) as f32;
+    let sb = rgb[2] as f32;
+    let sg = rgb[1] as f32;
+    let sr = rgb[0] as f32;
+    let ob = (sb * sb * a + db * db * inv)
+        .sqrt()
+        .round()
+        .clamp(0.0, 255.0) as u32;
+    let og = (sg * sg * a + dg * dg * inv)
+        .sqrt()
+        .round()
+        .clamp(0.0, 255.0) as u32;
+    let or = (sr * sr * a + dr * dr * inv)
+        .sqrt()
+        .round()
+        .clamp(0.0, 255.0) as u32;
     *dst = ob | (og << 8) | (or << 16) | 0xFF00_0000;
 }
 
@@ -814,7 +862,7 @@ pub fn draw_aa_segment(
     let dx = x1 - x0;
     let dy = y1 - y0;
     let len = (dx * dx + dy * dy).sqrt();
-    let expand = radius + 1.5;
+    let expand = radius + AA_FEATHER + 0.5;
     for y in min_y..=max_y {
         let row = (y * stride) as usize;
         let fy = y as f32 + 0.5;
@@ -825,9 +873,9 @@ pub fn draw_aa_segment(
         for x in sx0..=sx1 {
             let fx = x as f32 + 0.5;
             let d = dist_point_to_segment(fx, fy, x0, y0, x1, y1);
-            let cov = (radius + 0.5 - d).clamp(0.0, 1.0);
-            if cov > 0.0 {
-                blend_pixel(&mut buf[row + x as usize], rgb, cov * alpha);
+            let cov = aa_coverage(d, radius);
+            if cov > 0.001 {
+                blend_pixel_gamma(&mut buf[row + x as usize], rgb, cov * alpha);
             }
         }
     }
@@ -927,102 +975,362 @@ fn points_bounds(points: &[(i32, i32)], pad: i32, bounds_w: i32, bounds_h: i32) 
     .intersect(RectI::new(0, 0, bounds_w, bounds_h))
 }
 
-/// 增量绘制一段画笔笔迹，返回实际修改的局部脏矩形。
-#[allow(clippy::too_many_arguments)]
-pub fn stamp_brush_segment(
-    buf: &mut [u32],
-    stride: i32,
-    height: i32,
-    clip: RectI,
-    p0: (i32, i32),
-    p1: (i32, i32),
-    width: i32,
-    rgb: [u8; 3],
-) -> Option<RectI> {
-    let radius = (width.max(1) as f32) * 0.5;
-    draw_aa_segment(
-        buf,
-        stride,
-        height,
-        clip,
-        p0.0 as f32 + 0.5,
-        p0.1 as f32 + 0.5,
-        p1.0 as f32 + 0.5,
-        p1.1 as f32 + 0.5,
-        radius,
-        rgb,
-        1.0,
-    );
-    let pad = radius.ceil() as i32 + 2;
-    let lx = p0.0.min(p1.0) - pad;
-    let ty = p0.1.min(p1.1) - pad;
-    let rx = p0.0.max(p1.0) + pad + 1;
-    let by = p0.1.max(p1.1) + pad + 1;
-    RectI::new(lx, ty, rx - lx, by - ty).intersect(clip)
+/// 画笔 / 荧光笔采样点最小间距过滤，消除低速拖动时的 1px 整数阶梯抖动。
+#[inline]
+pub fn should_append_stroke_point(prev: (i32, i32), next: (i32, i32), scale: f32) -> bool {
+    let min_step = (2.2 * scale.clamp(1.0, 2.5)).max(2.0);
+    let min_sq = (min_step * min_step).round() as i32;
+    let dx = next.0 - prev.0;
+    let dy = next.1 - prev.1;
+    dx * dx + dy * dy >= min_sq
 }
 
-/// 增量绘制一段荧光笔：用选区级覆盖率蒙版去重，既 O(1) 极速又避免折线接头叠色变暗。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StrokeStyle {
+    Brush { color: [u8; 3], width: i32 },
+    Highlighter { color: [u8; 3], width: i32 },
+}
+
+impl StrokeStyle {
+    #[inline]
+    fn radius(self) -> f32 {
+        match self {
+            Self::Brush { width, .. } => (width.max(1) as f32) * 0.5,
+            Self::Highlighter { width, .. } => (width.max(2) as f32) * 2.0,
+        }
+    }
+
+    #[inline]
+    fn composite(self, base_px: u32, cov: f32) -> u32 {
+        let mut px = base_px;
+        match self {
+            Self::Brush { color, .. } => blend_pixel_gamma(&mut px, color, cov),
+            Self::Highlighter { color, .. } => blend_highlighter_pixel(&mut px, color, cov),
+        }
+        px
+    }
+}
+
+#[inline]
+fn pt_f32(p: (i32, i32)) -> (f32, f32) {
+    (p.0 as f32 + 0.5, p.1 as f32 + 0.5)
+}
+
+#[inline]
+fn mid_f32(a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
+    ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5)
+}
+
+type SegF = ((f32, f32), (f32, f32));
+
+/// 将中点二次贝塞尔曲线 `Q(a, ctrl, b)` 自适应细分为亚像素折线段（弦高误差 < 0.2px）。
+fn append_quad_bezier_segments(a: (f32, f32), ctrl: (f32, f32), b: (f32, f32), out: &mut Vec<SegF>) {
+    let l1 = ((ctrl.0 - a.0).powi(2) + (ctrl.1 - a.1).powi(2)).sqrt();
+    let l2 = ((b.0 - ctrl.0).powi(2) + (b.1 - ctrl.1).powi(2)).sqrt();
+    let chord = l1 + l2;
+    if chord <= 1e-3 {
+        return;
+    }
+    let mid = mid_f32(a, b);
+    let dev = 0.5 * ((ctrl.0 - mid.0).powi(2) + (ctrl.1 - mid.1).powi(2)).sqrt();
+    let steps = if dev < 0.12 {
+        1
+    } else {
+        let flat_steps = (dev / 0.18).sqrt().ceil() as usize;
+        let len_steps = (chord / 2.5).ceil() as usize;
+        flat_steps.max(len_steps).clamp(2, 28)
+    };
+    let mut prev = a;
+    let inv_steps = 1.0 / steps as f32;
+    for k in 1..=steps {
+        let t = if k == steps { 1.0 } else { k as f32 * inv_steps };
+        let u = 1.0 - t;
+        let x = u * u * a.0 + 2.0 * u * t * ctrl.0 + t * t * b.0;
+        let y = u * u * a.1 + 2.0 * u * t * ctrl.1 + t * t * b.1;
+        let curr = (x, y);
+        out.push((prev, curr));
+        prev = curr;
+    }
+}
+
+fn collect_smooth_stroke_segments(points: &[(i32, i32)]) -> Vec<SegF> {
+    let mut out = Vec::with_capacity(points.len() * 3);
+    match points.len() {
+        0 => {}
+        1 => {
+            let p0 = pt_f32(points[0]);
+            out.push((p0, p0));
+        }
+        2 => {
+            let p0 = pt_f32(points[0]);
+            let p1 = pt_f32(points[1]);
+            let m0 = mid_f32(p0, p1);
+            out.push((p0, m0));
+            out.push((m0, p1));
+        }
+        n => {
+            let p0 = pt_f32(points[0]);
+            let p1 = pt_f32(points[1]);
+            out.push((p0, mid_f32(p0, p1)));
+            for i in 1..n - 1 {
+                let prev = pt_f32(points[i - 1]);
+                let curr = pt_f32(points[i]);
+                let next = pt_f32(points[i + 1]);
+                append_quad_bezier_segments(
+                    mid_f32(prev, curr),
+                    curr,
+                    mid_f32(curr, next),
+                    &mut out,
+                );
+            }
+            let p_prev = pt_f32(points[n - 2]);
+            let p_last = pt_f32(points[n - 1]);
+            out.push((mid_f32(p_prev, p_last), p_last));
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn stamp_highlighter_segment(
+fn stamp_segment_onto_sel(
     buf: &mut [u32],
     committed_sel: &[u32],
-    hl_mask: &mut [f32],
+    stroke_mask: &mut [f32],
     stride: i32,
     height: i32,
     sel: RectI,
-    p0: (i32, i32),
-    p1: (i32, i32),
-    width: i32,
-    rgb: [u8; 3],
+    a: (f32, f32),
+    b: (f32, f32),
+    radius: f32,
+    pad: i32,
+    expand: f32,
+    style: StrokeStyle,
+    write_mask: bool,
 ) -> Option<RectI> {
     let sw = sel.w.max(0) as usize;
-    let sh = sel.h.max(0) as usize;
-    if committed_sel.len() < sw * sh || hl_mask.len() < sw * sh {
-        return None;
-    }
-    let radius = (width.max(2) as f32) * 2.0;
-    let pad = radius.ceil() as i32 + 2;
-    let ax = p0.0 as f32 + 0.5;
-    let ay = p0.1 as f32 + 0.5;
-    let bx = p1.0 as f32 + 0.5;
-    let by = p1.1 as f32 + 0.5;
-    let x0 = (ax.min(bx).floor() as i32 - pad).max(sel.x).max(0);
-    let x1 = (ax.max(bx).ceil() as i32 + pad)
+    let x0 = (a.0.min(b.0).floor() as i32 - pad).max(sel.x).max(0);
+    let x1 = (a.0.max(b.0).ceil() as i32 + pad)
         .min(sel.right() - 1)
         .min(stride - 1);
-    let y0 = (ay.min(by).floor() as i32 - pad).max(sel.y).max(0);
-    let y1 = (ay.max(by).ceil() as i32 + pad)
+    let y0 = (a.1.min(b.1).floor() as i32 - pad).max(sel.y).max(0);
+    let y1 = (a.1.max(b.1).ceil() as i32 + pad)
         .min(sel.bottom() - 1)
         .min(height - 1);
     if x0 > x1 || y0 > y1 {
         return None;
     }
-    let dx = bx - ax;
-    let dy = by - ay;
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
     let len = (dx * dx + dy * dy).sqrt();
-    let expand = radius + 1.5;
     for y in y0..=y1 {
         let row = (y * stride) as usize;
         let sel_row = (y - sel.y) as usize * sw;
         let fy = y as f32 + 0.5;
-        let (sx0, sx1) = segment_row_x_span(fy, ax, ay, dx, dy, len, expand, x0, x1);
+        let (sx0, sx1) = segment_row_x_span(fy, a.0, a.1, dx, dy, len, expand, x0, x1);
         if sx0 > sx1 {
             continue;
         }
         for x in sx0..=sx1 {
             let fx = x as f32 + 0.5;
-            let d = dist_point_to_segment(fx, fy, ax, ay, bx, by);
-            let cov = (radius + 0.5 - d).clamp(0.0, 1.0);
+            let d = dist_point_to_segment(fx, fy, a.0, a.1, b.0, b.1);
+            let cov = aa_coverage(d, radius);
+            if cov <= 0.001 {
+                continue;
+            }
             let s_idx = sel_row + (x - sel.x) as usize;
-            if cov > hl_mask[s_idx] + 0.001 {
-                hl_mask[s_idx] = cov;
-                let mut px = committed_sel[s_idx];
-                blend_highlighter_pixel(&mut px, rgb, cov);
-                buf[row + x as usize] = px;
+            if cov > stroke_mask[s_idx] {
+                if write_mask {
+                    stroke_mask[s_idx] = cov;
+                }
+                buf[row + x as usize] = style.composite(committed_sel[s_idx], cov);
             }
         }
     }
     Some(RectI::new(x0, y0, x1 - x0 + 1, y1 - y0 + 1))
+}
+
+/// 将局部子矩形 `sub ∩ sel` 恢复为 `committed_sel` 与当前实时笔画（已定型蒙版 + 可选末端短尾）的干净合成结果。
+#[allow(clippy::too_many_arguments)]
+pub fn restore_stroke_mask_rect(
+    buf: &mut [u32],
+    committed_sel: &[u32],
+    stroke_mask: &[f32],
+    stride: i32,
+    height: i32,
+    sel: RectI,
+    sub: RectI,
+    tail_points: &[(i32, i32)],
+    style: StrokeStyle,
+) -> Option<RectI> {
+    let sw = sel.w.max(0) as usize;
+    let sh = sel.h.max(0) as usize;
+    if committed_sel.len() < sw * sh || stroke_mask.len() < sw * sh {
+        return None;
+    }
+    let clipped = sub
+        .intersect(sel)?
+        .intersect(RectI::new(0, 0, stride, height))?;
+    let radius = style.radius();
+    let tail_seg = if tail_points.len() >= 2 {
+        let p_prev = pt_f32(tail_points[tail_points.len() - 2]);
+        let p_last = pt_f32(tail_points[tail_points.len() - 1]);
+        let a = mid_f32(p_prev, p_last);
+        let pad = (radius + AA_FEATHER).ceil() as i32 + 2;
+        let tail_box = RectI::new(
+            a.0.min(p_last.0).floor() as i32 - pad,
+            a.1.min(p_last.1).floor() as i32 - pad,
+            (a.0.max(p_last.0).ceil() as i32 - a.0.min(p_last.0).floor() as i32) + pad * 2 + 1,
+            (a.1.max(p_last.1).ceil() as i32 - a.1.min(p_last.1).floor() as i32) + pad * 2 + 1,
+        );
+        tail_box.intersect(clipped).map(|_| (a, p_last))
+    } else {
+        None
+    };
+
+    for y in clipped.y..clipped.bottom() {
+        let row = (y * stride) as usize;
+        let sel_row = (y - sel.y) as usize * sw;
+        let fy = y as f32 + 0.5;
+        for x in clipped.x..clipped.right() {
+            let s_idx = sel_row + (x - sel.x) as usize;
+            let mut cov = stroke_mask[s_idx];
+            if let Some((ta, tb)) = tail_seg {
+                let fx = x as f32 + 0.5;
+                let tail_cov = aa_coverage(dist_point_to_segment(fx, fy, ta.0, ta.1, tb.0, tb.1), radius);
+                if tail_cov > cov {
+                    cov = tail_cov;
+                }
+            }
+            let base = committed_sel[s_idx];
+            buf[row + x as usize] = if cov > 0.001 {
+                style.composite(base, cov)
+            } else {
+                base
+            };
+        }
+    }
+    Some(clipped)
+}
+
+/// 画笔 / 荧光笔增量光滑渲染：
+/// 1. 恢复上一帧临时尾部区域到已定型贝塞尔曲线；
+/// 2. 将新增定型的中点二次贝塞尔曲线写入选区级 max-coverage 蒙版并单次混合；
+/// 3. 实时预览末端短尾（不污染蒙版），既跟手又与松手后的最终提交逐像素一致。
+///
+/// 返回 `(本次局部脏矩形, 下次需擦除的临时尾部脏矩形)`。
+#[allow(clippy::too_many_arguments)]
+pub fn stamp_stroke_incremental(
+    buf: &mut [u32],
+    committed_sel: &[u32],
+    stroke_mask: &mut [f32],
+    stride: i32,
+    height: i32,
+    sel: RectI,
+    points: &[(i32, i32)],
+    old_len: usize,
+    prev_tail_dirty: Option<RectI>,
+    style: StrokeStyle,
+) -> (Option<RectI>, Option<RectI>) {
+    let sw = sel.w.max(0) as usize;
+    let sh = sel.h.max(0) as usize;
+    if points.is_empty() || committed_sel.len() < sw * sh || stroke_mask.len() < sw * sh {
+        return (None, prev_tail_dirty);
+    }
+    let radius = style.radius();
+    let pad = (radius + AA_FEATHER).ceil() as i32 + 2;
+    let expand = radius + AA_FEATHER + 0.5;
+    let mut frame_dirty: Option<RectI> = None;
+
+    if let Some(old_tail) = prev_tail_dirty {
+        if let Some(restored) = restore_stroke_mask_rect(
+            buf,
+            committed_sel,
+            stroke_mask,
+            stride,
+            height,
+            sel,
+            old_tail,
+            &[],
+            style,
+        ) {
+            frame_dirty = Some(restored);
+        }
+    }
+
+    let mut finalized = Vec::with_capacity(16);
+    if points.len() == 1 {
+        if old_len == 0 {
+            let p0 = pt_f32(points[0]);
+            finalized.push((p0, p0));
+        }
+    } else {
+        if old_len <= 1 {
+            let p0 = pt_f32(points[0]);
+            let p1 = pt_f32(points[1]);
+            finalized.push((p0, mid_f32(p0, p1)));
+        }
+        let start_i = old_len.saturating_sub(1).max(1);
+        for i in start_i..points.len() - 1 {
+            let p_prev = pt_f32(points[i - 1]);
+            let p_curr = pt_f32(points[i]);
+            let p_next = pt_f32(points[i + 1]);
+            append_quad_bezier_segments(
+                mid_f32(p_prev, p_curr),
+                p_curr,
+                mid_f32(p_curr, p_next),
+                &mut finalized,
+            );
+        }
+    }
+
+    for (a, b) in finalized {
+        if let Some(d) = stamp_segment_onto_sel(
+            buf,
+            committed_sel,
+            stroke_mask,
+            stride,
+            height,
+            sel,
+            a,
+            b,
+            radius,
+            pad,
+            expand,
+            style,
+            true,
+        ) {
+            frame_dirty = Some(frame_dirty.map_or(d, |acc| acc.union(d)));
+        }
+    }
+
+    let next_tail_dirty = if points.len() >= 2 {
+        let p_prev = pt_f32(points[points.len() - 2]);
+        let p_last = pt_f32(points[points.len() - 1]);
+        let tail_a = mid_f32(p_prev, p_last);
+        let tail_dirty = stamp_segment_onto_sel(
+            buf,
+            committed_sel,
+            stroke_mask,
+            stride,
+            height,
+            sel,
+            tail_a,
+            p_last,
+            radius,
+            pad,
+            expand,
+            style,
+            false,
+        );
+        if let Some(d) = tail_dirty {
+            frame_dirty = Some(frame_dirty.map_or(d, |acc| acc.union(d)));
+        }
+        tail_dirty
+    } else {
+        None
+    };
+
+    (frame_dirty, next_tail_dirty)
 }
 
 /// 增量应用一段马赛克（对齐网格平均色幂等，重复扫过同格结果不变），返回脏矩形。
@@ -1256,10 +1564,10 @@ fn draw_ellipse_outline(
 
     let inv_rx2 = 1.0 / (rx * rx);
     let inv_ry2 = 1.0 / (ry * ry);
-    let outer_rx = rx + half_w + 1.5;
-    let outer_ry = ry + half_w + 1.5;
-    let inner_rx = (rx - half_w - 1.5).max(0.0);
-    let inner_ry = (ry - half_w - 1.5).max(0.0);
+    let outer_rx = rx + half_w + AA_FEATHER + 1.0;
+    let outer_ry = ry + half_w + AA_FEATHER + 1.0;
+    let inner_rx = (rx - half_w - AA_FEATHER - 1.0).max(0.0);
+    let inner_ry = (ry - half_w - AA_FEATHER - 1.0).max(0.0);
 
     for y in min_y..=max_y {
         let row = (y * stride) as usize;
@@ -1308,9 +1616,9 @@ fn draw_ellipse_outline(
                 let gx = 2.0 * dx * inv_rx2;
                 let grad = (gx * gx + gy * gy).sqrt().max(1e-5);
                 let approx_dist = (f - 1.0).abs() / grad;
-                let cov = (half_w + 0.5 - approx_dist).clamp(0.0, 1.0);
-                if cov > 0.0 {
-                    blend_pixel(&mut buf[row + x as usize], rgb, cov);
+                let cov = aa_coverage(approx_dist, half_w);
+                if cov > 0.001 {
+                    blend_pixel_gamma(&mut buf[row + x as usize], rgb, cov);
                 }
             }
         };
@@ -1324,63 +1632,7 @@ fn draw_ellipse_outline(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_filled_triangle(
-    buf: &mut [u32],
-    stride: i32,
-    height: i32,
-    clip: RectI,
-    p0: (f32, f32),
-    p1: (f32, f32),
-    p2: (f32, f32),
-    rgb: [u8; 3],
-    alpha: f32,
-) {
-    let min_x = (p0.0.min(p1.0).min(p2.0).floor() as i32 - 1)
-        .max(clip.x)
-        .max(0);
-    let max_x = (p0.0.max(p1.0).max(p2.0).ceil() as i32 + 1)
-        .min(clip.right() - 1)
-        .min(stride - 1);
-    let min_y = (p0.1.min(p1.1).min(p2.1).floor() as i32 - 1)
-        .max(clip.y)
-        .max(0);
-    let max_y = (p0.1.max(p1.1).max(p2.1).ceil() as i32 + 1)
-        .min(clip.bottom() - 1)
-        .min(height - 1);
-    if min_x > max_x || min_y > max_y {
-        return;
-    }
-
-    let edge = |ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32| -> f32 {
-        (px - ax) * (by - ay) - (py - ay) * (bx - ax)
-    };
-    let area = edge(p0.0, p0.1, p1.0, p1.1, p2.0, p2.1);
-    if area.abs() < 1e-4 {
-        return;
-    }
-    let sign = if area > 0.0 { 1.0 } else { -1.0 };
-    let l01 = ((p1.0 - p0.0).powi(2) + (p1.1 - p0.1).powi(2)).sqrt().max(1e-4);
-    let l12 = ((p2.0 - p1.0).powi(2) + (p2.1 - p1.1).powi(2)).sqrt().max(1e-4);
-    let l20 = ((p0.0 - p2.0).powi(2) + (p0.1 - p2.1).powi(2)).sqrt().max(1e-4);
-
-    for y in min_y..=max_y {
-        let row = (y * stride) as usize;
-        let py = y as f32 + 0.5;
-        for x in min_x..=max_x {
-            let px = x as f32 + 0.5;
-            let d0 = sign * edge(p0.0, p0.1, p1.0, p1.1, px, py) / l01;
-            let d1 = sign * edge(p1.0, p1.1, p2.0, p2.1, px, py) / l12;
-            let d2 = sign * edge(p2.0, p2.1, p0.0, p0.1, px, py) / l20;
-            let min_d = d0.min(d1).min(d2);
-            let cov = (min_d + 0.5).clamp(0.0, 1.0);
-            if cov > 0.0 {
-                blend_pixel(&mut buf[row + x as usize], rgb, cov * alpha);
-            }
-        }
-    }
-}
-
+/// 箭头光栅化：杆身与三角尖端在箭头包围盒内按最大覆盖率合并，单次伽马矫正混合，消除接缝重影。
 #[allow(clippy::too_many_arguments)]
 fn draw_arrow(
     buf: &mut [u32],
@@ -1410,91 +1662,134 @@ fn draw_arrow(
     let py = ux;
 
     let stroke = width.max(2) as f32;
+    let shaft_r = stroke * 0.5;
     let head_len = (stroke * 3.6).clamp(11.0, 34.0).min(len * 0.65);
     let head_half_w = head_len * 0.44;
     let shaft_end_x = fx1 - ux * (head_len * 0.72);
     let shaft_end_y = fy1 - uy * (head_len * 0.72);
 
-    draw_aa_segment(
-        buf,
-        stride,
-        height,
-        clip,
-        fx0,
-        fy0,
-        shaft_end_x,
-        shaft_end_y,
-        stroke * 0.5,
-        rgb,
-        1.0,
-    );
-
     let base_x = fx1 - ux * head_len;
     let base_y = fy1 - uy * head_len;
-    let left = (base_x + px * head_half_w, base_y + py * head_half_w);
-    let right = (base_x - px * head_half_w, base_y - py * head_half_w);
-    draw_filled_triangle(buf, stride, height, clip, (fx1, fy1), left, right, rgb, 1.0);
+    let p0 = (fx1, fy1);
+    let p1 = (base_x + px * head_half_w, base_y + py * head_half_w);
+    let p2 = (base_x - px * head_half_w, base_y - py * head_half_w);
+
+    let hx0 = (p0.0.min(p1.0).min(p2.0).floor() as i32 - 2)
+        .max(clip.x)
+        .max(0);
+    let hx1 = (p0.0.max(p1.0).max(p2.0).ceil() as i32 + 2)
+        .min(clip.right() - 1)
+        .min(stride - 1);
+    let hy0 = (p0.1.min(p1.1).min(p2.1).floor() as i32 - 2)
+        .max(clip.y)
+        .max(0);
+    let hy1 = (p0.1.max(p1.1).max(p2.1).ceil() as i32 + 2)
+        .min(clip.bottom() - 1)
+        .min(height - 1);
+    let has_head_box = hx0 <= hx1 && hy0 <= hy1;
+
+    // 1. 绘制箭头包围盒之外的杆身像素
+    let s_pad = (shaft_r + AA_FEATHER).ceil() as i32 + 2;
+    let s_min_x = (fx0.min(shaft_end_x).floor() as i32 - s_pad)
+        .max(clip.x)
+        .max(0);
+    let s_max_x = (fx0.max(shaft_end_x).ceil() as i32 + s_pad)
+        .min(clip.right() - 1)
+        .min(stride - 1);
+    let s_min_y = (fy0.min(shaft_end_y).floor() as i32 - s_pad)
+        .max(clip.y)
+        .max(0);
+    let s_max_y = (fy0.max(shaft_end_y).ceil() as i32 + s_pad)
+        .min(clip.bottom() - 1)
+        .min(height - 1);
+    if s_min_x <= s_max_x && s_min_y <= s_max_y {
+        let sdx = shaft_end_x - fx0;
+        let sdy = shaft_end_y - fy0;
+        let slen = (sdx * sdx + sdy * sdy).sqrt();
+        let s_expand = shaft_r + AA_FEATHER + 0.5;
+        for y in s_min_y..=s_max_y {
+            let row = (y * stride) as usize;
+            let fy = y as f32 + 0.5;
+            let (rx0, rx1) =
+                segment_row_x_span(fy, fx0, fy0, sdx, sdy, slen, s_expand, s_min_x, s_max_x);
+            if rx0 > rx1 {
+                continue;
+            }
+            let in_head_y = has_head_box && y >= hy0 && y <= hy1;
+            for x in rx0..=rx1 {
+                if in_head_y && x >= hx0 && x <= hx1 {
+                    continue;
+                }
+                let fx = x as f32 + 0.5;
+                let d = dist_point_to_segment(fx, fy, fx0, fy0, shaft_end_x, shaft_end_y);
+                let cov = aa_coverage(d, shaft_r);
+                if cov > 0.001 {
+                    blend_pixel_gamma(&mut buf[row + x as usize], rgb, cov);
+                }
+            }
+        }
+    }
+
+    // 2. 在箭头包围盒内把杆身与三角尖端覆盖率取 max 后单次混合
+    if !has_head_box {
+        return;
+    }
+    let edge = |ax: f32, ay: f32, bx: f32, by: f32, qx: f32, qy: f32| -> f32 {
+        (qx - ax) * (by - ay) - (qy - ay) * (bx - ax)
+    };
+    let area = edge(p0.0, p0.1, p1.0, p1.1, p2.0, p2.1);
+    let sign = if area >= 0.0 { 1.0 } else { -1.0 };
+    let valid_tri = area.abs() >= 1e-4;
+    let l01 = ((p1.0 - p0.0).powi(2) + (p1.1 - p0.1).powi(2))
+        .sqrt()
+        .max(1e-4);
+    let l12 = ((p2.0 - p1.0).powi(2) + (p2.1 - p1.1).powi(2))
+        .sqrt()
+        .max(1e-4);
+    let l20 = ((p0.0 - p2.0).powi(2) + (p0.1 - p2.1).powi(2))
+        .sqrt()
+        .max(1e-4);
+
+    for y in hy0..=hy1 {
+        let row = (y * stride) as usize;
+        let qy = y as f32 + 0.5;
+        for x in hx0..=hx1 {
+            let qx = x as f32 + 0.5;
+            let tri_cov = if valid_tri {
+                let d0 = sign * edge(p0.0, p0.1, p1.0, p1.1, qx, qy) / l01;
+                let d1 = sign * edge(p1.0, p1.1, p2.0, p2.1, qx, qy) / l12;
+                let d2 = sign * edge(p2.0, p2.1, p0.0, p0.1, qx, qy) / l20;
+                aa_signed_coverage(d0.min(d1).min(d2))
+            } else {
+                0.0
+            };
+            let shaft_cov = aa_coverage(
+                dist_point_to_segment(qx, qy, fx0, fy0, shaft_end_x, shaft_end_y),
+                shaft_r,
+            );
+            let cov = tri_cov.max(shaft_cov);
+            if cov > 0.001 {
+                blend_pixel_gamma(&mut buf[row + x as usize], rgb, cov);
+            }
+        }
+    }
 }
 
-fn draw_brush_stroke(
+/// 整笔合并覆盖率后单次混合（画笔 / 荧光笔统一使用中点二次贝塞尔平滑路径），
+/// 既避免相邻线段接头把抗锯齿叠坏成硬像素块，也保证与实时增量渲染逐像素一致。
+fn draw_stroke_masked(
     buf: &mut [u32],
     stride: i32,
     height: i32,
     clip: RectI,
     points: &[(i32, i32)],
-    width: i32,
-    rgb: [u8; 3],
+    style: StrokeStyle,
 ) {
     if points.is_empty() {
         return;
     }
-    let radius = (width.max(1) as f32) * 0.5;
-    if points.len() == 1 {
-        draw_aa_disc(
-            buf,
-            stride,
-            height,
-            clip,
-            points[0].0 as f32 + 0.5,
-            points[0].1 as f32 + 0.5,
-            radius,
-            rgb,
-            1.0,
-        );
-        return;
-    }
-    for pair in points.windows(2) {
-        draw_aa_segment(
-            buf,
-            stride,
-            height,
-            clip,
-            pair[0].0 as f32 + 0.5,
-            pair[0].1 as f32 + 0.5,
-            pair[1].0 as f32 + 0.5,
-            pair[1].1 as f32 + 0.5,
-            radius,
-            rgb,
-            1.0,
-        );
-    }
-}
-
-/// 荧光笔整笔合并覆盖率后再混合，避免折线接头处重复叠色发暗。
-fn draw_highlighter_stroke(
-    buf: &mut [u32],
-    stride: i32,
-    height: i32,
-    clip: RectI,
-    points: &[(i32, i32)],
-    width: i32,
-    rgb: [u8; 3],
-) {
-    if points.is_empty() {
-        return;
-    }
-    let radius = (width.max(2) as f32) * 2.0;
-    let pad = radius.ceil() as i32 + 2;
+    let radius = style.radius();
+    let pad = (radius + AA_FEATHER).ceil() as i32 + 2;
     let mut min_x = i32::MAX;
     let mut max_x = i32::MIN;
     let mut min_y = i32::MAX;
@@ -1515,48 +1810,35 @@ fn draw_highlighter_stroke(
     let mw = (x1 - x0 + 1) as usize;
     let mh = (y1 - y0 + 1) as usize;
     let mut mask = vec![0f32; mw * mh];
+    let expand = radius + AA_FEATHER + 0.5;
 
-    let stamp_seg = |mask: &mut [f32], ax: f32, ay: f32, bx: f32, by: f32| {
-        let sx0 = (ax.min(bx).floor() as i32 - pad).max(x0);
-        let sx1 = (ax.max(bx).ceil() as i32 + pad).min(x1);
-        let sy0 = (ay.min(by).floor() as i32 - pad).max(y0);
-        let sy1 = (ay.max(by).ceil() as i32 + pad).min(y1);
-        let dx = bx - ax;
-        let dy = by - ay;
+    for (a, b) in collect_smooth_stroke_segments(points) {
+        let sx0 = (a.0.min(b.0).floor() as i32 - pad).max(x0);
+        let sx1 = (a.0.max(b.0).ceil() as i32 + pad).min(x1);
+        let sy0 = (a.1.min(b.1).floor() as i32 - pad).max(y0);
+        let sy1 = (a.1.max(b.1).ceil() as i32 + pad).min(y1);
+        if sx0 > sx1 || sy0 > sy1 {
+            continue;
+        }
+        let dx = b.0 - a.0;
+        let dy = b.1 - a.1;
         let len = (dx * dx + dy * dy).sqrt();
-        let expand = radius + 1.5;
         for y in sy0..=sy1 {
             let my = (y - y0) as usize * mw;
             let fy = y as f32 + 0.5;
-            let (rx0, rx1) = segment_row_x_span(fy, ax, ay, dx, dy, len, expand, sx0, sx1);
+            let (rx0, rx1) = segment_row_x_span(fy, a.0, a.1, dx, dy, len, expand, sx0, sx1);
             if rx0 > rx1 {
                 continue;
             }
             for x in rx0..=rx1 {
                 let fx = x as f32 + 0.5;
-                let d = dist_point_to_segment(fx, fy, ax, ay, bx, by);
-                let cov = (radius + 0.5 - d).clamp(0.0, 1.0);
+                let d = dist_point_to_segment(fx, fy, a.0, a.1, b.0, b.1);
+                let cov = aa_coverage(d, radius);
                 let idx = my + (x - x0) as usize;
                 if cov > mask[idx] {
                     mask[idx] = cov;
                 }
             }
-        }
-    };
-
-    if points.len() == 1 {
-        let px = points[0].0 as f32 + 0.5;
-        let py = points[0].1 as f32 + 0.5;
-        stamp_seg(&mut mask, px, py, px, py);
-    } else {
-        for pair in points.windows(2) {
-            stamp_seg(
-                &mut mask,
-                pair[0].0 as f32 + 0.5,
-                pair[0].1 as f32 + 0.5,
-                pair[1].0 as f32 + 0.5,
-                pair[1].1 as f32 + 0.5,
-            );
         }
     }
 
@@ -1566,10 +1848,48 @@ fn draw_highlighter_stroke(
         for x in x0..=x1 {
             let cov = mask[my + (x - x0) as usize];
             if cov > 0.001 {
-                blend_highlighter_pixel(&mut buf[row + x as usize], rgb, cov);
+                buf[row + x as usize] = style.composite(buf[row + x as usize], cov);
             }
         }
     }
+}
+
+fn draw_brush_stroke(
+    buf: &mut [u32],
+    stride: i32,
+    height: i32,
+    clip: RectI,
+    points: &[(i32, i32)],
+    width: i32,
+    rgb: [u8; 3],
+) {
+    draw_stroke_masked(
+        buf,
+        stride,
+        height,
+        clip,
+        points,
+        StrokeStyle::Brush { color: rgb, width },
+    );
+}
+
+fn draw_highlighter_stroke(
+    buf: &mut [u32],
+    stride: i32,
+    height: i32,
+    clip: RectI,
+    points: &[(i32, i32)],
+    width: i32,
+    rgb: [u8; 3],
+) {
+    draw_stroke_masked(
+        buf,
+        stride,
+        height,
+        clip,
+        points,
+        StrokeStyle::Highlighter { color: rgb, width },
+    );
 }
 
 /// 按笔刷覆盖的对齐网格块求平均色，实现马赛克打码。
@@ -1794,6 +2114,58 @@ pub fn draw_toolbar(
 ) {
     let full = RectI::new(0, 0, stride, height);
     let s = layout.scale;
+    // 尺寸徽章底板
+    draw_rounded_rect_fill(
+        buf,
+        stride,
+        height,
+        full,
+        layout.size_badge,
+        6.0 * s,
+        [20, 22, 28],
+        0.88,
+    );
+    draw_rounded_rect_stroke(
+        buf,
+        stride,
+        height,
+        full,
+        layout.size_badge,
+        6.0 * s,
+        1.0,
+        [68, 72, 88],
+        0.85,
+    );
+    draw_toolbar_bars(
+        buf,
+        stride,
+        height,
+        layout,
+        active_tool,
+        color_idx,
+        size_idx,
+        can_undo,
+        can_redo,
+        hovered,
+    );
+}
+
+/// 仅绘制主工具栏与次级参数条（不含尺寸徽章），供全屏局部重绘按实际相交区域单独补画。
+#[allow(clippy::too_many_arguments)]
+pub fn draw_toolbar_bars(
+    buf: &mut [u32],
+    stride: i32,
+    height: i32,
+    layout: &ToolbarLayout,
+    active_tool: Tool,
+    color_idx: usize,
+    size_idx: usize,
+    can_undo: bool,
+    can_redo: bool,
+    hovered: Option<ToolbarAction>,
+) {
+    let full = RectI::new(0, 0, stride, height);
+    let s = layout.scale;
     let radius = 9.0 * s;
     let bar_bg = [30, 32, 40];
     let bar_border = [68, 72, 88];
@@ -1804,10 +2176,6 @@ pub fn draw_toolbar(
     let danger_hover = [229, 72, 77];
     let icon_fg = [238, 240, 246];
     let icon_dim = [112, 118, 134];
-
-    // 尺寸徽章底板
-    draw_rounded_rect_fill(buf, stride, height, full, layout.size_badge, 6.0 * s, [20, 22, 28], 0.88);
-    draw_rounded_rect_stroke(buf, stride, height, full, layout.size_badge, 6.0 * s, 1.0, bar_border, 0.85);
 
     // 主工具栏 & 次级工具栏底板（含柔和阴影）
     for bar in std::iter::once(layout.main_bar).chain(layout.sub_bar) {
@@ -2086,9 +2454,10 @@ fn draw_confirm_icon(
 mod tests {
     use super::{
         annotation_dirty_rect, apply_handle_drag, button_tooltip, compute_toolbar, dim_buffer,
-        draw_selection_chrome, draw_toolbar, hit_handle, render_non_text_annotation, rgb_to_bgra,
-        stamp_brush_segment, stamp_highlighter_segment, stamp_mosaic_segment, Annotation,
-        CanvasState, DragHandle, MonitorBox, RectI, Tool, ToolbarAction, PALETTE,
+        draw_selection_chrome, draw_toolbar, draw_toolbar_bars, hit_handle,
+        render_non_text_annotation, restore_stroke_mask_rect, rgb_to_bgra,
+        should_append_stroke_point, stamp_mosaic_segment, stamp_stroke_incremental, Annotation,
+        CanvasState, DragHandle, MonitorBox, RectI, StrokeStyle, Tool, ToolbarAction, PALETTE,
     };
 
     #[test]
@@ -2342,50 +2711,134 @@ mod tests {
         let h = 120;
         let sel = RectI::new(10, 10, 100, 100);
         let white = rgb_to_bgra([255, 255, 255]);
+        let committed_sel = vec![white; (sel.w * sel.h) as usize];
 
-        // 1. 增量画笔每段修改严格落在返回脏矩形内，且斜线中点着色
-        let mut brush_buf = vec![white; (w * h) as usize];
-        let dirty1 = stamp_brush_segment(
-            &mut brush_buf,
+        // 1. 采样点最小间距过滤：屏蔽 1px 阶梯抖动，保留真实移动
+        assert!(!should_append_stroke_point((50, 50), (51, 50), 1.0));
+        assert!(!should_append_stroke_point((50, 50), (51, 51), 1.0));
+        assert!(should_append_stroke_point((50, 50), (53, 50), 1.0));
+        assert!(!should_append_stroke_point((50, 50), (53, 50), 2.0));
+        assert!(should_append_stroke_point((50, 50), (55, 50), 2.0));
+
+        // 2. 画笔逐点增量 + 批量合并增量，结果均与松手后的全量贝塞尔渲染逐像素完全一致
+        let curve_pts = [(20, 25), (45, 22), (72, 35), (86, 68), (58, 92), (32, 82)];
+        let brush_style = StrokeStyle::Brush {
+            color: PALETTE[0],
+            width: 4,
+        };
+        let mut full_brush = vec![white; (w * h) as usize];
+        render_non_text_annotation(
+            &mut full_brush,
             w,
             h,
             sel,
-            (20, 20),
-            (85, 90),
-            4,
-            PALETTE[0],
-        )
-        .expect("brush dirty rect");
-        assert_eq!(brush_buf[(55 * w + 52) as usize], rgb_to_bgra(PALETTE[0]));
-        for y in 0..h {
-            for x in 0..w {
-                if brush_buf[(y * w + x) as usize] != white {
-                    assert!(dirty1.contains(x, y), "brush leaked outside dirty rect at ({x},{y})");
+            &Annotation::Brush {
+                points: curve_pts.to_vec(),
+                color: PALETTE[0],
+                width: 4,
+            },
+        );
+        // 模拟逐点流入 & 批量合并流入两种轨迹
+        for batches in [vec![1usize, 2, 3, 4, 5, 6], vec![1, 4, 6]] {
+            let mut inc_brush = vec![white; (w * h) as usize];
+            let mut mask = vec![0.0f32; (sel.w * sel.h) as usize];
+            let mut prev_tail = None;
+            let mut old_len = 0usize;
+            let mut total_dirty: Option<RectI> = None;
+            for next_len in batches {
+                let (d, tail) = stamp_stroke_incremental(
+                    &mut inc_brush,
+                    &committed_sel,
+                    &mut mask,
+                    w,
+                    h,
+                    sel,
+                    &curve_pts[..next_len],
+                    old_len,
+                    prev_tail,
+                    brush_style,
+                );
+                if let Some(dr) = d {
+                    total_dirty = Some(total_dirty.map_or(dr, |a| a.union(dr)));
+                }
+                prev_tail = tail;
+                old_len = next_len;
+            }
+            assert_eq!(inc_brush, full_brush);
+            let dirty = total_dirty.expect("brush dirty rect");
+            for y in 0..h {
+                for x in 0..w {
+                    if inc_brush[(y * w + x) as usize] != white {
+                        assert!(dirty.contains(x, y));
+                    }
                 }
             }
         }
 
-        // 2. 增量荧光笔来回重叠绘制不叠色变暗，与整笔渲染像素完全一致
-        let pts = [(25, 40), (80, 40), (50, 40), (80, 75)];
-        let committed_sel = vec![white; (sel.w * sel.h) as usize];
+        // 3. 密集采样点不把边缘抗锯齿叠成硬纯色块，且直角折线被贝塞尔平滑过渡
+        let dense_line: Vec<(i32, i32)> = (0..20).map(|i| (20 + i * 3, 50)).collect();
+        let mut dense_buf = vec![white; (w * h) as usize];
+        render_non_text_annotation(
+            &mut dense_buf,
+            w,
+            h,
+            sel,
+            &Annotation::Brush {
+                points: dense_line,
+                color: PALETTE[0],
+                width: 4,
+            },
+        );
+        let solid_red = rgb_to_bgra(PALETTE[0]);
+        assert_eq!(dense_buf[(50 * w + 50) as usize], solid_red);
+        // 距离中心线 2.0px 处（半径恰好等于 2.0）应保持柔和中间抗锯齿色，既非纯白也非硬纯红
+        let edge_px = dense_buf[(52 * w + 50) as usize];
+        assert_ne!(edge_px, white);
+        assert_ne!(edge_px, solid_red);
+
+        let mut corner_buf = vec![white; (w * h) as usize];
+        render_non_text_annotation(
+            &mut corner_buf,
+            w,
+            h,
+            sel,
+            &Annotation::Brush {
+                points: vec![(20, 20), (80, 20), (80, 80)],
+                color: PALETTE[3],
+                width: 4,
+            },
+        );
+        // 二次贝塞尔平滑 Q((50,20),(80,20),(80,50)) 在 t=0.5 处顶点为 (72.5, 27.5)，尖角顶点 (80, 20) 被平滑圆角带过
+        assert_ne!(corner_buf[(27 * w + 72) as usize], white);
+        assert_eq!(corner_buf[(20 * w + 80) as usize], white);
+
+        // 4. 增量荧光笔来回重叠绘制不叠色变暗，与整笔渲染像素完全一致
+        let hl_pts = [(25, 40), (80, 40), (50, 40), (80, 75)];
+        let hl_style = StrokeStyle::Highlighter {
+            color: PALETTE[1],
+            width: 4,
+        };
         let mut hl_mask = vec![0.0f32; (sel.w * sel.h) as usize];
         let mut inc_hl = vec![white; (w * h) as usize];
+        let mut prev_tail = None;
         let mut total_dirty: Option<RectI> = None;
-        for pair in pts.windows(2) {
-            if let Some(d) = stamp_highlighter_segment(
+        for next_len in 1..=hl_pts.len() {
+            let (d, tail) = stamp_stroke_incremental(
                 &mut inc_hl,
                 &committed_sel,
                 &mut hl_mask,
                 w,
                 h,
                 sel,
-                pair[0],
-                pair[1],
-                4,
-                PALETTE[1],
-            ) {
-                total_dirty = Some(total_dirty.map_or(d, |a| a.union(d)));
+                &hl_pts[..next_len],
+                next_len - 1,
+                prev_tail,
+                hl_style,
+            );
+            if let Some(dr) = d {
+                total_dirty = Some(total_dirty.map_or(dr, |a| a.union(dr)));
             }
+            prev_tail = tail;
         }
         let mut full_hl = vec![white; (w * h) as usize];
         render_non_text_annotation(
@@ -2394,7 +2847,7 @@ mod tests {
             h,
             sel,
             &Annotation::Highlighter {
-                points: pts.to_vec(),
+                points: hl_pts.to_vec(),
                 color: PALETTE[1],
                 width: 4,
             },
@@ -2409,7 +2862,7 @@ mod tests {
             }
         }
 
-        // 3. 增量马赛克重复扫过同一网格保持幂等
+        // 5. 增量马赛克重复扫过同一网格保持幂等
         let mut mos = vec![0u32; (w * h) as usize];
         for y in 0..h {
             for x in 0..w {
@@ -2504,5 +2957,85 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn toolbar_bars_redraw_after_mask_restore_never_overdarkens_or_touches_badge() {
+        let w = 800;
+        let h = 600;
+        let sel = RectI::new(0, 0, w, h);
+        let white = rgb_to_bgra([255, 255, 255]);
+        let committed_sel = vec![white; (w * h) as usize];
+        let mut mask = vec![0.0f32; (w * h) as usize];
+        let style = StrokeStyle::Brush {
+            color: PALETTE[0],
+            width: 4,
+        };
+        let mon = [MonitorBox {
+            x: 0,
+            y: 0,
+            w,
+            h,
+            scale: 1.0,
+        }];
+        let tb = compute_toolbar(sel, Tool::Brush, &mon, w, h);
+        let bar_pad = (4.0 * tb.scale).ceil() as i32 + 2;
+        let main_exp = tb.main_bar.expand(bar_pad, w, h);
+        let sub_exp = tb.sub_bar.expect("brush sub bar").expand(bar_pad, w, h);
+
+        // 先画一笔穿过工具栏区域的画笔轨迹
+        let mut buf = vec![white; (w * h) as usize];
+        let pts = [
+            (tb.main_bar.x - 10, tb.main_bar.y + 10),
+            (tb.main_bar.x + 80, tb.main_bar.y + 10),
+        ];
+        let _ = stamp_stroke_incremental(
+            &mut buf,
+            &committed_sel,
+            &mut mask,
+            w,
+            h,
+            sel,
+            &pts,
+            0,
+            None,
+            style,
+        );
+
+        // 单次绘制工具栏条（不碰 size_badge）
+        draw_toolbar_bars(&mut buf, w, h, &tb, Tool::Brush, 0, 1, true, false, None);
+        let after_one_draw = buf.clone();
+        // 验证 draw_toolbar_bars 不会修改远处的 size_badge 像素
+        let badge_cx = tb.size_badge.x + tb.size_badge.w / 2;
+        let badge_cy = tb.size_badge.y + tb.size_badge.h / 2;
+        assert_eq!(after_one_draw[(badge_cy * w + badge_cx) as usize], white);
+
+        // 连续模拟 5 帧“还原背景 + 重画工具栏条”，阴影与底板像素必须与单次绘制完全一致，不越叠越黑
+        for _ in 0..5 {
+            let _ = restore_stroke_mask_rect(
+                &mut buf,
+                &committed_sel,
+                &mask,
+                w,
+                h,
+                sel,
+                main_exp,
+                &pts,
+                style,
+            );
+            let _ = restore_stroke_mask_rect(
+                &mut buf,
+                &committed_sel,
+                &mask,
+                w,
+                h,
+                sel,
+                sub_exp,
+                &pts,
+                style,
+            );
+            draw_toolbar_bars(&mut buf, w, h, &tb, Tool::Brush, 0, 1, true, false, None);
+        }
+        assert_eq!(buf, after_one_draw);
     }
 }
