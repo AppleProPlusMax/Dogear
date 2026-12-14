@@ -2,7 +2,7 @@
 //! 本模块保持纯 Rust 无 Win32 句柄依赖，便于完整单元测试。
 
 pub const MIN_EDGE: i32 = 8;
-pub const MAX_PIXELS: i64 = 64_000_000;
+pub use crate::images::MAX_PIXELS;
 
 /// 6 种高辨识度标注颜色（RGB）。
 pub const PALETTE: [[u8; 3]; 6] = [
@@ -846,17 +846,24 @@ fn blend_highlighter_pixel(dst: &mut u32, rgb: [u8; 3], coverage: f32) {
 }
 
 #[inline]
-fn dist_point_to_segment(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
+fn dist_point_to_segment_sq(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
     let dx = x1 - x0;
     let dy = y1 - y0;
     let len_sq = dx * dx + dy * dy;
     if len_sq <= 1e-6 {
-        return ((px - x0).powi(2) + (py - y0).powi(2)).sqrt();
+        let ex = px - x0;
+        let ey = py - y0;
+        return ex * ex + ey * ey;
     }
     let t = (((px - x0) * dx + (py - y0) * dy) / len_sq).clamp(0.0, 1.0);
-    let proj_x = x0 + t * dx;
-    let proj_y = y0 + t * dy;
-    ((px - proj_x).powi(2) + (py - proj_y).powi(2)).sqrt()
+    let ex = px - (x0 + t * dx);
+    let ey = py - (y0 + t * dy);
+    ex * ex + ey * ey
+}
+
+#[inline]
+fn dist_point_to_segment(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
+    dist_point_to_segment_sq(px, py, x0, y0, x1, y1).sqrt()
 }
 
 #[inline]
@@ -913,6 +920,8 @@ pub fn draw_aa_segment(
     let dy = y1 - y0;
     let len = (dx * dx + dy * dy).sqrt();
     let expand = radius + AA_FEATHER + 0.5;
+    let max_r = radius + AA_FEATHER;
+    let max_r_sq = max_r * max_r;
     for y in min_y..=max_y {
         let row = (y * stride) as usize;
         let fy = y as f32 + 0.5;
@@ -922,8 +931,11 @@ pub fn draw_aa_segment(
         }
         for x in sx0..=sx1 {
             let fx = x as f32 + 0.5;
-            let d = dist_point_to_segment(fx, fy, x0, y0, x1, y1);
-            let cov = aa_coverage(d, radius);
+            let d_sq = dist_point_to_segment_sq(fx, fy, x0, y0, x1, y1);
+            if d_sq >= max_r_sq {
+                continue;
+            }
+            let cov = aa_coverage(d_sq.sqrt(), radius);
             if cov > 0.001 {
                 blend_pixel_gamma(&mut buf[row + x as usize], rgb, cov * alpha);
             }
@@ -1172,6 +1184,8 @@ fn stamp_segment_onto_sel(
     let dx = b.0 - a.0;
     let dy = b.1 - a.1;
     let len = (dx * dx + dy * dy).sqrt();
+    let max_r = radius + AA_FEATHER;
+    let max_r_sq = max_r * max_r;
     for y in y0..=y1 {
         let row = (y * stride) as usize;
         let sel_row = (y - sel.y) as usize * sw;
@@ -1182,8 +1196,11 @@ fn stamp_segment_onto_sel(
         }
         for x in sx0..=sx1 {
             let fx = x as f32 + 0.5;
-            let d = dist_point_to_segment(fx, fy, a.0, a.1, b.0, b.1);
-            let cov = aa_coverage(d, radius);
+            let d_sq = dist_point_to_segment_sq(fx, fy, a.0, a.1, b.0, b.1);
+            if d_sq >= max_r_sq {
+                continue;
+            }
+            let cov = aa_coverage(d_sq.sqrt(), radius);
             if cov <= 0.001 {
                 continue;
             }
@@ -1479,7 +1496,36 @@ fn apply_mosaic_from_committed(
 ) {
     let sw = sel.w.max(0) as usize;
     let sh = sel.h.max(0) as usize;
-    if points.is_empty() || committed_sel.len() < sw * sh {
+    if committed_sel.len() < sw * sh {
+        return;
+    }
+    apply_mosaic_blocks(
+        buf,
+        Some(committed_sel),
+        stride,
+        height,
+        sel,
+        write_clip,
+        points,
+        radius,
+        block,
+    );
+}
+
+/// 统一的 O(N) 马赛克光栅化器：按段遍历局部网格块并用 visited 表去重，避免长笔画 O(面积×点数) 卡顿。
+#[allow(clippy::too_many_arguments)]
+fn apply_mosaic_blocks(
+    buf: &mut [u32],
+    committed_sel: Option<&[u32]>,
+    stride: i32,
+    height: i32,
+    sel: RectI,
+    write_clip: RectI,
+    points: &[(i32, i32)],
+    radius: i32,
+    block: i32,
+) {
+    if points.is_empty() {
         return;
     }
     let Some(wclip) = write_clip
@@ -1488,8 +1534,10 @@ fn apply_mosaic_from_committed(
     else {
         return;
     };
+    let sw = sel.w.max(0) as usize;
     let b = block.max(4);
     let r = radius.max(b) as f32;
+    let r_sq = r * r;
     let pad = r.ceil() as i32 + b;
 
     let mut min_x = i32::MAX;
@@ -1502,80 +1550,123 @@ fn apply_mosaic_from_committed(
         min_y = min_y.min(y);
         max_y = max_y.max(y);
     }
-    let bx0 = ((min_x - pad).max(wclip.x).max(0) / b) * b;
-    let bx1 = (max_x + pad).min(wclip.right() - 1).min(stride - 1);
-    let by0 = ((min_y - pad).max(wclip.y).max(0) / b) * b;
-    let by1 = (max_y + pad).min(wclip.bottom() - 1).min(height - 1);
-    if bx0 > bx1 || by0 > by1 {
+    if max_x + pad < wclip.x
+        || min_x - pad >= wclip.right()
+        || max_y + pad < wclip.y
+        || min_y - pad >= wclip.bottom()
+    {
+        return;
+    }
+    let grid_bx0 = ((min_x - pad).max(wclip.x).max(0) / b) * b;
+    let grid_bx1 = ((max_x + pad).min(wclip.right() - 1).min(stride - 1) / b) * b;
+    let grid_by0 = ((min_y - pad).max(wclip.y).max(0) / b) * b;
+    let grid_by1 = ((max_y + pad).min(wclip.bottom() - 1).min(height - 1) / b) * b;
+    if grid_bx0 > grid_bx1 || grid_by0 > grid_by1 {
         return;
     }
 
-    let mut by = by0;
-    while by <= by1 {
-        let cy = by as f32 + b as f32 * 0.5;
-        let mut bx = bx0;
-        while bx <= bx1 {
-            let cx = bx as f32 + b as f32 * 0.5;
-            let hit = if points.len() == 1 {
-                let dx = cx - (points[0].0 as f32 + 0.5);
-                let dy = cy - (points[0].1 as f32 + 0.5);
-                dx * dx + dy * dy <= r * r
-            } else {
-                points.windows(2).any(|pair| {
-                    dist_point_to_segment(
-                        cx,
-                        cy,
-                        pair[0].0 as f32 + 0.5,
-                        pair[0].1 as f32 + 0.5,
-                        pair[1].0 as f32 + 0.5,
-                        pair[1].1 as f32 + 0.5,
-                    ) <= r
-                })
-            };
-            if hit {
-                // 采样始终按完整选区 `sel` 内的对齐网格块计算，保证与整笔提交颜色完全一致。
-                let sx0 = bx.max(sel.x).max(0);
-                let sx1 = (bx + b).min(sel.right()).min(stride);
-                let sy0 = by.max(sel.y).max(0);
-                let sy1 = (by + b).min(sel.bottom()).min(height);
-                let wx0 = sx0.max(wclip.x);
-                let wx1 = sx1.min(wclip.right());
-                let wy0 = sy0.max(wclip.y);
-                let wy1 = sy1.min(wclip.bottom());
-                if sx0 < sx1 && sy0 < sy1 && wx0 < wx1 && wy0 < wy1 {
-                    let mut sum_b = 0u64;
-                    let mut sum_g = 0u64;
-                    let mut sum_r = 0u64;
-                    let mut count = 0u64;
-                    for y in sy0..sy1 {
-                        let srow = (y - sel.y) as usize * sw;
-                        for x in sx0..sx1 {
-                            let px = committed_sel[srow + (x - sel.x) as usize];
-                            sum_b += u64::from(px & 0xFF);
-                            sum_g += u64::from((px >> 8) & 0xFF);
-                            sum_r += u64::from((px >> 16) & 0xFF);
-                            count += 1;
-                        }
-                    }
-                    if let (Some(avg_b), Some(avg_g), Some(avg_r)) = (
-                        sum_b.checked_div(count),
-                        sum_g.checked_div(count),
-                        sum_r.checked_div(count),
-                    ) {
-                        let avg = (avg_b as u32)
-                            | ((avg_g as u32) << 8)
-                            | ((avg_r as u32) << 16)
-                            | 0xFF00_0000;
-                        for y in wy0..wy1 {
-                            let row = (y * stride) as usize;
-                            buf[row + wx0 as usize..row + wx1 as usize].fill(avg);
+    let cols = ((grid_bx1 - grid_bx0) / b + 1) as usize;
+    let rows = ((grid_by1 - grid_by0) / b + 1) as usize;
+    let mut visited = vec![false; cols * rows];
+
+    let seg_count = if points.len() == 1 { 1 } else { points.len() - 1 };
+    for seg_idx in 0..seg_count {
+        let p0 = points[seg_idx];
+        let p1 = if points.len() == 1 {
+            points[0]
+        } else {
+            points[seg_idx + 1]
+        };
+        let smin_x = p0.0.min(p1.0) - pad;
+        let smax_x = p0.0.max(p1.0) + pad;
+        let smin_y = p0.1.min(p1.1) - pad;
+        let smax_y = p0.1.max(p1.1) + pad;
+        if smax_x < grid_bx0
+            || smin_x > grid_bx1 + b
+            || smax_y < grid_by0
+            || smin_y > grid_by1 + b
+        {
+            continue;
+        }
+        let seg_bx0 = (smin_x.max(grid_bx0) / b) * b;
+        let seg_bx1 = (smax_x.min(grid_bx1) / b) * b;
+        let seg_by0 = (smin_y.max(grid_by0) / b) * b;
+        let seg_by1 = (smax_y.min(grid_by1) / b) * b;
+
+        let ax = p0.0 as f32 + 0.5;
+        let ay = p0.1 as f32 + 0.5;
+        let bx_f = p1.0 as f32 + 0.5;
+        let by_f = p1.1 as f32 + 0.5;
+
+        let mut by = seg_by0;
+        while by <= seg_by1 {
+            let cy = by as f32 + b as f32 * 0.5;
+            let row_idx = ((by - grid_by0) / b) as usize * cols;
+            let mut bx = seg_bx0;
+            while bx <= seg_bx1 {
+                let cell_idx = row_idx + ((bx - grid_bx0) / b) as usize;
+                if !visited[cell_idx] {
+                    let cx = bx as f32 + b as f32 * 0.5;
+                    if dist_point_to_segment_sq(cx, cy, ax, ay, bx_f, by_f) <= r_sq {
+                        visited[cell_idx] = true;
+                        // 采样始终按完整选区 `sel` 内的对齐网格块计算，保证与整笔提交颜色完全一致。
+                        let sx0 = bx.max(sel.x).max(0);
+                        let sx1 = (bx + b).min(sel.right()).min(stride);
+                        let sy0 = by.max(sel.y).max(0);
+                        let sy1 = (by + b).min(sel.bottom()).min(height);
+                        let wx0 = sx0.max(wclip.x);
+                        let wx1 = sx1.min(wclip.right());
+                        let wy0 = sy0.max(wclip.y);
+                        let wy1 = sy1.min(wclip.bottom());
+                        if sx0 < sx1 && sy0 < sy1 && wx0 < wx1 && wy0 < wy1 {
+                            let mut sum_b = 0u64;
+                            let mut sum_g = 0u64;
+                            let mut sum_r = 0u64;
+                            let mut count = 0u64;
+                            if let Some(committed) = committed_sel {
+                                for y in sy0..sy1 {
+                                    let srow = (y - sel.y) as usize * sw;
+                                    for x in sx0..sx1 {
+                                        let px = committed[srow + (x - sel.x) as usize];
+                                        sum_b += u64::from(px & 0xFF);
+                                        sum_g += u64::from((px >> 8) & 0xFF);
+                                        sum_r += u64::from((px >> 16) & 0xFF);
+                                        count += 1;
+                                    }
+                                }
+                            } else {
+                                for y in sy0..sy1 {
+                                    let row = (y * stride) as usize;
+                                    for x in sx0..sx1 {
+                                        let px = buf[row + x as usize];
+                                        sum_b += u64::from(px & 0xFF);
+                                        sum_g += u64::from((px >> 8) & 0xFF);
+                                        sum_r += u64::from((px >> 16) & 0xFF);
+                                        count += 1;
+                                    }
+                                }
+                            }
+                            if let (Some(avg_b), Some(avg_g), Some(avg_r)) = (
+                                sum_b.checked_div(count),
+                                sum_g.checked_div(count),
+                                sum_r.checked_div(count),
+                            ) {
+                                let avg = (avg_b as u32)
+                                    | ((avg_g as u32) << 8)
+                                    | ((avg_r as u32) << 16)
+                                    | 0xFF00_0000;
+                                for y in wy0..wy1 {
+                                    let row = (y * stride) as usize;
+                                    buf[row + wx0 as usize..row + wx1 as usize].fill(avg);
+                                }
+                            }
                         }
                     }
                 }
+                bx += b;
             }
-            bx += b;
+            by += b;
         }
-        by += b;
     }
 }
 
@@ -2034,6 +2125,8 @@ fn draw_stroke_masked(
     let mh = (y1 - y0 + 1) as usize;
     let mut mask = vec![0f32; mw * mh];
     let expand = radius + AA_FEATHER + 0.5;
+    let max_r = radius + AA_FEATHER;
+    let max_r_sq = max_r * max_r;
 
     for (a, b) in collect_smooth_stroke_segments(points) {
         let sx0 = (a.0.min(b.0).floor() as i32 - pad).max(x0);
@@ -2055,8 +2148,11 @@ fn draw_stroke_masked(
             }
             for x in rx0..=rx1 {
                 let fx = x as f32 + 0.5;
-                let d = dist_point_to_segment(fx, fy, a.0, a.1, b.0, b.1);
-                let cov = aa_coverage(d, radius);
+                let d_sq = dist_point_to_segment_sq(fx, fy, a.0, a.1, b.0, b.1);
+                if d_sq >= max_r_sq {
+                    continue;
+                }
+                let cov = aa_coverage(d_sq.sqrt(), radius);
                 let idx = my + (x - x0) as usize;
                 if cov > mask[idx] {
                     mask[idx] = cov;
@@ -2125,93 +2221,7 @@ fn apply_mosaic_stroke(
     radius: i32,
     block: i32,
 ) {
-    if points.is_empty() {
-        return;
-    }
-    let b = block.max(4);
-    let r = radius.max(b) as f32;
-    let pad = r.ceil() as i32 + b;
-
-    let mut min_x = i32::MAX;
-    let mut max_x = i32::MIN;
-    let mut min_y = i32::MAX;
-    let mut max_y = i32::MIN;
-    for &(x, y) in points {
-        min_x = min_x.min(x);
-        max_x = max_x.max(x);
-        min_y = min_y.min(y);
-        max_y = max_y.max(y);
-    }
-    let bx0 = ((min_x - pad).max(clip.x).max(0) / b) * b;
-    let bx1 = (max_x + pad).min(clip.right() - 1).min(stride - 1);
-    let by0 = ((min_y - pad).max(clip.y).max(0) / b) * b;
-    let by1 = (max_y + pad).min(clip.bottom() - 1).min(height - 1);
-    if bx0 > bx1 || by0 > by1 {
-        return;
-    }
-
-    let mut by = by0;
-    while by <= by1 {
-        let cy = by as f32 + b as f32 * 0.5;
-        let mut bx = bx0;
-        while bx <= bx1 {
-            let cx = bx as f32 + b as f32 * 0.5;
-            let hit = if points.len() == 1 {
-                let dx = cx - (points[0].0 as f32 + 0.5);
-                let dy = cy - (points[0].1 as f32 + 0.5);
-                dx * dx + dy * dy <= r * r
-            } else {
-                points.windows(2).any(|pair| {
-                    dist_point_to_segment(
-                        cx,
-                        cy,
-                        pair[0].0 as f32 + 0.5,
-                        pair[0].1 as f32 + 0.5,
-                        pair[1].0 as f32 + 0.5,
-                        pair[1].1 as f32 + 0.5,
-                    ) <= r
-                })
-            };
-            if hit {
-                let x_start = bx.max(clip.x).max(0);
-                let x_end = (bx + b).min(clip.right()).min(stride);
-                let y_start = by.max(clip.y).max(0);
-                let y_end = (by + b).min(clip.bottom()).min(height);
-                if x_start < x_end && y_start < y_end {
-                    let mut sum_b = 0u64;
-                    let mut sum_g = 0u64;
-                    let mut sum_r = 0u64;
-                    let mut count = 0u64;
-                    for y in y_start..y_end {
-                        let row = (y * stride) as usize;
-                        for x in x_start..x_end {
-                            let px = buf[row + x as usize];
-                            sum_b += u64::from(px & 0xFF);
-                            sum_g += u64::from((px >> 8) & 0xFF);
-                            sum_r += u64::from((px >> 16) & 0xFF);
-                            count += 1;
-                        }
-                    }
-                    if let (Some(avg_b), Some(avg_g), Some(avg_r)) = (
-                        sum_b.checked_div(count),
-                        sum_g.checked_div(count),
-                        sum_r.checked_div(count),
-                    ) {
-                        let avg = (avg_b as u32)
-                            | ((avg_g as u32) << 8)
-                            | ((avg_r as u32) << 16)
-                            | 0xFF00_0000;
-                        for y in y_start..y_end {
-                            let row = (y * stride) as usize;
-                            buf[row + x_start as usize..row + x_end as usize].fill(avg);
-                        }
-                    }
-                }
-            }
-            bx += b;
-        }
-        by += b;
-    }
+    apply_mosaic_blocks(buf, None, stride, height, clip, clip, points, radius, block);
 }
 
 /// 渲染除文字之外的全部标注（文字由 capture.rs 借助 Windows GDI ClearType 绘制）。
@@ -3376,5 +3386,36 @@ mod tests {
             draw_toolbar_bars(&mut buf, w, h, &tb, Tool::Brush, 0, 1, true, false, None);
         }
         assert_eq!(buf, after_one_draw);
+    }
+
+    #[test]
+    fn mosaic_multi_segment_averages_cells_and_is_idempotent() {
+        let w = 64;
+        let h = 64;
+        let sel = RectI::new(0, 0, w, h);
+        // Checkerboard so any cell average differs from both endpoints
+        let mut committed = vec![0u32; (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                committed[(y * w + x) as usize] = if (x + y) % 2 == 0 {
+                    rgb_to_bgra([20, 40, 60])
+                } else {
+                    rgb_to_bgra([220, 200, 180])
+                };
+            }
+        }
+        let pts = [(12, 12), (28, 12), (28, 28), (12, 12)];
+        let mut once = committed.clone();
+        super::apply_mosaic_from_committed(&mut once, &committed, w, h, sel, sel, &pts, 8, 8);
+        // Applying again over the same committed source produces bit-identical output
+        let mut twice = once.clone();
+        super::apply_mosaic_from_committed(&mut twice, &committed, w, h, sel, sel, &pts, 8, 8);
+        assert_eq!(once, twice);
+        // Touched block around (12, 12) should be uniform averaged color (~120, 120, 120)
+        let avg = once[(12 * w + 12) as usize];
+        assert_eq!(avg, once[(13 * w + 12) as usize]);
+        assert_eq!(avg, rgb_to_bgra([120, 120, 120]));
+        // Untouched corner stays original checkerboard
+        assert_eq!(once[((h - 1) * w + (w - 1)) as usize], committed[((h - 1) * w + (w - 1)) as usize]);
     }
 }

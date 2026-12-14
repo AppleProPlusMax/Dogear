@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Size, State};
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
@@ -79,38 +80,62 @@ pub fn close_viewer_if_open(app: &AppHandle) -> bool {
     true
 }
 
-fn escape_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
+static ESCAPE_WORKER: OnceLock<Arc<(Mutex<bool>, Condvar)>> = OnceLock::new();
+static NUDGING: AtomicBool = AtomicBool::new(false);
+static REFOCUS_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+struct FlagReset(&'static AtomicBool);
+
+impl Drop for FlagReset {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
-/// 面板可见时才占用 Esc。注册必须离开主线程，否则会和快捷键回调互相卡住。
+/// 面板可见时才占用 Esc。单后台线程合并同步，避免每次失焦/聚焦重复创建 OS 线程，也不阻塞主线程快捷键回调。
 fn set_escape(app: &AppHandle, enabled: bool) {
     ESCAPE_WANTED.store(enabled, Ordering::SeqCst);
     if !crate::settings::shortcuts_available() {
         return;
     }
-    let app = app.clone();
-    thread::spawn(move || {
-        if !crate::settings::shortcuts_available() {
-            return;
-        }
-        let _guard = escape_lock().lock().unwrap_or_else(|err| err.into_inner());
-        let shortcuts = app.global_shortcut();
-        let want = ESCAPE_WANTED.load(Ordering::SeqCst);
-        let registered = shortcuts.is_registered("Escape");
-        if want == registered {
-            return;
-        }
-        let result = if want {
-            shortcuts.register("Escape")
-        } else {
-            shortcuts.unregister("Escape")
-        };
-        if let Err(err) = result {
-            eprintln!("Esc 快捷键同步失败: {err}");
-        }
+    let pair = ESCAPE_WORKER.get_or_init(|| {
+        let pair = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_pair = Arc::clone(&pair);
+        let app = app.clone();
+        thread::spawn(move || loop {
+            {
+                let mut pending = worker_pair.0.lock().unwrap_or_else(|err| err.into_inner());
+                while !*pending {
+                    pending = worker_pair
+                        .1
+                        .wait(pending)
+                        .unwrap_or_else(|err| err.into_inner());
+                }
+                *pending = false;
+            }
+            if !crate::settings::shortcuts_available() {
+                continue;
+            }
+            let shortcuts = app.global_shortcut();
+            let want = ESCAPE_WANTED.load(Ordering::SeqCst);
+            let registered = shortcuts.is_registered("Escape");
+            if want == registered {
+                continue;
+            }
+            let result = if want {
+                shortcuts.register("Escape")
+            } else {
+                shortcuts.unregister("Escape")
+            };
+            if let Err(err) = result {
+                eprintln!("Esc 快捷键同步失败: {err}");
+            }
+        });
+        pair
     });
+    let mut pending = pair.0.lock().unwrap_or_else(|err| err.into_inner());
+    *pending = true;
+    pair.1.notify_one();
 }
 
 /// 窗口重新得到焦点（例如从任务栏还原）时重新占用 Esc。
@@ -226,30 +251,25 @@ pub fn hide(app: &AppHandle) {
     let _ = close_viewer_if_open(app);
     let _ = close_settings_if_open(app);
     set_search_nonempty(false);
-    set_escape(app, false);
-    if let Some(window) = app.get_webview_window("main") {
-        if window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false) {
-            if let Ok(pos) = window.outer_position() {
-                crate::settings::save_window_position(app, pos.x, pos.y);
-            }
-        }
-        let _ = window.hide();
-    }
-    crate::settings::abort_shortcut_capture(app);
+    hide_temporarily(app);
 }
 
 /// 为截图（常驻模式）或自动粘贴临时隐藏窗口：保留搜索框与设置页状态，恢复后 Esc 行为保持一致。
 pub fn hide_temporarily(app: &AppHandle) {
     set_escape(app, false);
     if let Some(window) = app.get_webview_window("main") {
-        if window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false) {
-            if let Ok(pos) = window.outer_position() {
-                crate::settings::save_window_position(app, pos.x, pos.y);
-            }
-        }
+        save_visible_position(app, &window);
         let _ = window.hide();
     }
     crate::settings::abort_shortcut_capture(app);
+}
+
+fn save_visible_position(app: &AppHandle, window: &tauri::WebviewWindow) {
+    if window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false) {
+        if let Ok(pos) = window.outer_position() {
+            crate::settings::save_window_position(app, pos.x, pos.y);
+        }
+    }
 }
 
 /// 粘贴没切到目标窗口时把面板叫回来。不绑定输入线程，也不重置搜索。
@@ -259,7 +279,7 @@ pub fn reveal_after_failed_paste(app: &AppHandle) {
     };
     if let Some(state) = app.try_state::<Mutex<AppState>>() {
         if let Ok(mut guard) = state.lock() {
-            guard.ignore_blur_until = state::now_ms() + 800;
+            guard.extend_ignore_blur(Duration::from_millis(800));
         }
     }
     let _ = window.unminimize();
@@ -301,7 +321,7 @@ pub fn reveal_in_place(app: &AppHandle) {
     }
     if let Some(state) = app.try_state::<Mutex<AppState>>() {
         if let Ok(mut guard) = state.lock() {
-            guard.ignore_blur_until = state::now_ms() + 400;
+            guard.extend_ignore_blur(Duration::from_millis(400));
         }
     }
     let _ = window.show();
@@ -332,16 +352,23 @@ fn arm_blur_grace(app: &AppHandle) {
     if let Some(state) = app.try_state::<Mutex<AppState>>() {
         capture_foreground(&state);
         if let Ok(mut guard) = state.lock() {
-            guard.ignore_blur_until = state::now_ms() + 400;
+            guard.extend_ignore_blur(Duration::from_millis(400));
         }
     }
 }
 
 /// 窗口创建时是隐藏的。部分机器上 WebView2 显示后仍停在空的毛玻璃上，改一次尺寸才会把页面画出来。
 pub fn nudge_surface(window: &tauri::WebviewWindow) {
+    if NUDGING.swap(true, Ordering::SeqCst) {
+        return;
+    }
     let window = window.clone();
     thread::spawn(move || {
-        thread::sleep(std::time::Duration::from_millis(48));
+        let _reset = FlagReset(&NUDGING);
+        thread::sleep(Duration::from_millis(48));
+        if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
+            return;
+        }
         let Ok(size) = window.inner_size() else {
             return;
         };
@@ -417,6 +444,7 @@ pub fn hide_panel(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 pub fn minimize_panel(app: AppHandle) -> Result<(), String> {
     let window = app.get_webview_window("main").ok_or("缺少主窗口".to_string())?;
+    save_visible_position(&app, &window);
     crate::settings::abort_shortcut_capture(&app);
     set_escape(&app, false);
     window.minimize().map_err(|err| format!("无法缩小窗口: {err}"))
@@ -426,16 +454,15 @@ pub fn minimize_panel(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 pub fn arm_window_drag(state: State<'_, Mutex<AppState>>) -> Result<(), String> {
     let mut guard = state.lock().map_err(|_| "状态锁失败".to_string())?;
-    guard.drag_blur_until = state::now_ms() + 800;
+    guard.extend_drag_blur(Duration::from_millis(800));
     Ok(())
 }
 
 pub fn drag_blur_active(state: &Mutex<AppState>) -> bool {
-    let until = state
+    state
         .lock()
-        .map(|guard| guard.drag_blur_until)
-        .unwrap_or(0);
-    state::now_ms() < until
+        .map(|guard| guard.drag_blur_active())
+        .unwrap_or(false)
 }
 
 /// 鼠标还按在窗口里：失焦是拖动，不是点到了别的程序。
@@ -462,21 +489,28 @@ pub fn pointer_is_dragging(window: &tauri::WebviewWindow) -> bool {
 
 /// 拖动结束后把焦点还给面板，否则之后点外面不会再触发隐藏。
 pub fn refocus_after_drag(app: AppHandle) {
+    if REFOCUS_ACTIVE.swap(true, Ordering::SeqCst) {
+        return;
+    }
     thread::spawn(move || {
-        let start = state::now_ms();
-        while left_button_down() && state::now_ms() - start < 30_000 {
-            thread::sleep(std::time::Duration::from_millis(16));
+        let _reset = FlagReset(&REFOCUS_ACTIVE);
+        let started = Instant::now();
+        while left_button_down() && started.elapsed() < Duration::from_secs(30) {
+            thread::sleep(Duration::from_millis(16));
         }
-        thread::sleep(std::time::Duration::from_millis(32));
+        thread::sleep(Duration::from_millis(32));
         if let Some(state) = app.try_state::<Mutex<AppState>>() {
             if let Ok(mut guard) = state.lock() {
-                guard.drag_blur_until = 0;
+                guard.drag_blur_until = None;
             }
+        }
+        if is_capture_active(&app) {
+            return;
         }
         let Some(window) = app.get_webview_window("main") else {
             return;
         };
-        if !window.is_visible().unwrap_or(false) {
+        if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
             return;
         }
         if let Ok(hwnd) = window.hwnd() {
@@ -503,7 +537,7 @@ pub async fn list_clips(state: State<'_, Mutex<AppState>>) -> Result<Vec<crate::
 /// 图片原图的 data URL。路径不交给前端，避免 webview 直接访问文件系统。
 #[tauri::command]
 pub async fn clip_image(state: State<'_, Mutex<AppState>>, id: i64) -> Result<String, String> {
-    let path = clip_file(&state, id, false)?;
+    let path = clip_file(&state, id)?;
     tauri::async_runtime::spawn_blocking(move || crate::images::read_as_data_url(&path))
         .await
         .map_err(|_| "读取图片被中断".to_string())?
@@ -602,7 +636,10 @@ pub async fn delete_clip(app: AppHandle, id: i64) -> Result<(), String> {
                 .position(|clip| clip.id == id)
                 .ok_or("记录不存在")?;
             let removed = guard.clips.remove(index);
-            unused_image_hashes(&guard.clips, std::slice::from_ref(&removed))
+            let candidate = (removed.kind == "image")
+                .then_some(removed.hash.as_deref())
+                .flatten();
+            state::unused_image_hashes(&guard.clips, candidate)
         };
         crate::storage::delete_saved(&[id]);
         crate::images::remove_hashes(&app, &hashes);
@@ -666,7 +703,10 @@ pub async fn clear_clips(app: AppHandle) -> Result<(), String> {
                 }
                 false
             });
-            let hashes = unused_hash_list(&guard.clips, &removed_hashes);
+            let hashes = state::unused_image_hashes(
+                &guard.clips,
+                removed_hashes.iter().map(String::as_str),
+            );
             (removed_ids, hashes)
         };
         crate::storage::delete_saved(&removed_ids);
@@ -680,19 +720,6 @@ pub async fn clear_clips(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-fn unused_hash_list(kept: &[crate::state::Clip], removed: &[String]) -> Vec<String> {
-    let mut hashes = Vec::new();
-    for hash in removed {
-        let still_used = kept.iter().any(|item| {
-            item.kind == "image" && item.hash.as_deref() == Some(hash.as_str())
-        });
-        if !still_used && !hashes.iter().any(|item| item == hash) {
-            hashes.push(hash.clone());
-        }
-    }
-    hashes
-}
-
 pub(crate) fn notify_pruned(app: &AppHandle, removed_ids: Vec<i64>) {
     if removed_ids.is_empty() {
         return;
@@ -703,29 +730,9 @@ pub(crate) fn notify_pruned(app: &AppHandle, removed_ids: Vec<i64>) {
     );
 }
 
-fn unused_image_hashes(kept: &[crate::state::Clip], removed: &[crate::state::Clip]) -> Vec<String> {
-    let mut hashes = Vec::new();
-    for clip in removed {
-        if clip.kind != "image" {
-            continue;
-        }
-        let Some(hash) = clip.hash.clone() else {
-            continue;
-        };
-        let still_used = kept
-            .iter()
-            .any(|item| item.kind == "image" && item.hash.as_deref() == Some(hash.as_str()));
-        if !still_used && !hashes.iter().any(|item| item == &hash) {
-            hashes.push(hash);
-        }
-    }
-    hashes
-}
-
 fn clip_file(
     state: &State<'_, Mutex<AppState>>,
     id: i64,
-    thumb: bool,
 ) -> Result<std::path::PathBuf, String> {
     let guard = state.lock().map_err(|_| "状态锁失败".to_string())?;
     let clip = guard
@@ -733,12 +740,10 @@ fn clip_file(
         .iter()
         .find(|clip| clip.id == id)
         .ok_or("记录不存在")?;
-    let path = if thumb {
-        clip.thumb_path.as_ref()
-    } else {
-        clip.file_path.as_ref()
-    };
-    path.map(std::path::PathBuf::from).ok_or_else(|| "这条记录没有图片".into())
+    clip.file_path
+        .as_ref()
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| "这条记录没有图片".into())
 }
 
 fn cursor_pos() -> Option<POINT> {
@@ -783,6 +788,21 @@ fn scale_window_size(width: u32, height: u32, from_scale: f64, to_scale: f64) ->
     )
 }
 
+fn clamp_to_work_area(
+    monitor: &tauri::Monitor,
+    win: PhysicalSize<u32>,
+    x: i32,
+    y: i32,
+) -> (i32, i32) {
+    let area = monitor.work_area();
+    let max_x = area.position.x + area.size.width as i32 - win.width as i32;
+    let max_y = area.position.y + area.size.height as i32 - win.height as i32;
+    (
+        x.clamp(area.position.x, max_x.max(area.position.x)),
+        y.clamp(area.position.y, max_y.max(area.position.y)),
+    )
+}
+
 fn clamp_to_monitor(
     window: &tauri::WebviewWindow,
     monitor: Option<tauri::Monitor>,
@@ -792,14 +812,8 @@ fn clamp_to_monitor(
     let Some(monitor) = monitor else {
         return (x, y);
     };
-    let area = monitor.work_area();
     let win = target_window_size(window, &monitor);
-    let max_x = area.position.x + area.size.width as i32 - win.width as i32;
-    let max_y = area.position.y + area.size.height as i32 - win.height as i32;
-    (
-        x.clamp(area.position.x, max_x.max(area.position.x)),
-        y.clamp(area.position.y, max_y.max(area.position.y)),
-    )
+    clamp_to_work_area(&monitor, win, x, y)
 }
 
 fn center_in_monitor(window: &tauri::WebviewWindow, monitor: Option<tauri::Monitor>) {
@@ -811,7 +825,7 @@ fn center_in_monitor(window: &tauri::WebviewWindow, monitor: Option<tauri::Monit
     let win = target_window_size(window, &monitor);
     let raw_x = area.position.x + (area.size.width as i32 - win.width as i32) / 2;
     let raw_y = area.position.y + (area.size.height as i32 - win.height as i32) / 2;
-    let (x, y) = clamp_to_monitor(window, Some(monitor), raw_x, raw_y);
+    let (x, y) = clamp_to_work_area(&monitor, win, raw_x, raw_y);
     let _ = window.set_position(PhysicalPosition::new(x, y));
 }
 
@@ -823,7 +837,13 @@ fn position_near_cursor(window: &tauri::WebviewWindow) {
         .monitor_from_point(point.x as f64, point.y as f64)
         .ok()
         .flatten()
-        .or_else(|| active_monitor(window));
+        .or_else(|| {
+            window
+                .current_monitor()
+                .ok()
+                .flatten()
+                .or_else(|| window.primary_monitor().ok().flatten())
+        });
     let scale = monitor.as_ref().map(|m| m.scale_factor()).unwrap_or(1.0);
     let offset_y = (12.0 * scale).round() as i32;
     let raw_x = point.x;
@@ -841,7 +861,7 @@ fn position_bottom_right(window: &tauri::WebviewWindow) {
     let edge_margin = (16.0 * monitor.scale_factor()).round() as i32;
     let raw_x = area.position.x + area.size.width as i32 - win.width as i32 - edge_margin;
     let raw_y = area.position.y + area.size.height as i32 - win.height as i32 - edge_margin;
-    let (x, y) = clamp_to_monitor(window, Some(monitor), raw_x, raw_y);
+    let (x, y) = clamp_to_work_area(&monitor, win, raw_x, raw_y);
     let _ = window.set_position(PhysicalPosition::new(x, y));
 }
 
@@ -853,10 +873,16 @@ fn position_remembered(
         center_in_monitor(window, active_monitor(window));
         return;
     };
+    let win = window
+        .outer_size()
+        .unwrap_or(PhysicalSize::new(780, 640));
+    let cx = raw_x + (win.width as i32) / 2;
+    let cy = raw_y + (win.height as i32) / 2;
     let monitor = window
         .monitor_from_point(raw_x as f64, raw_y as f64)
         .ok()
         .flatten()
+        .or_else(|| window.monitor_from_point(cx as f64, cy as f64).ok().flatten())
         .or_else(|| window.primary_monitor().ok().flatten());
     let (x, y) = clamp_to_monitor(window, monitor, raw_x, raw_y);
     let _ = window.set_position(PhysicalPosition::new(x, y));

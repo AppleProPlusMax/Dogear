@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { SEARCH_CHARS } from "./listWindow.ts";
-import { colorizeJson, colorizeSql, paint } from "./richText.ts";
+import { colorizeJson, colorizeSql, MAX_HIGHLIGHT_MATCHES, paint, toPaintMode } from "./richText.ts";
 
 test("highlight keeps the original letters and ignores the tail", () => {
   const body = `${"a".repeat(SEARCH_CHARS)}NEEDLE`;
@@ -138,4 +138,29 @@ test("unicode case-folding length expansion still highlights matches", () => {
   const parts = paint(text, "plain", "İ".toLowerCase());
   assert.equal(parts.map((part) => part.text).join(""), text);
   assert.equal(parts.filter((part) => part.hit).map((part) => part.text).join(""), "İ");
+});
+
+test("sql colorizer handles backslash-escaped and doubled quotes", () => {
+  const escaped = "SELECT 'O\\'Reilly FROM' FROM authors WHERE note = 'O''Brien SELECT'";
+  const parts = colorizeSql(escaped);
+  assert.equal(parts.map((part) => part.text).join(""), escaped);
+  const words = parts.filter((part) => part.tone === "kw").map((part) => part.text);
+  assert.deepEqual(words, ["SELECT", "FROM", "WHERE"]);
+});
+
+test("highlight merges contiguous matches and caps total ranges", () => {
+  const contiguous = paint("aaaa", "plain", "a");
+  assert.deepEqual(contiguous, [{ text: "aaaa", hit: true, tone: "" }]);
+
+  const repetitive = "a ".repeat(MAX_HIGHLIGHT_MATCHES + 100);
+  const capped = paint(repetitive, "plain", "a");
+  assert.equal(capped.map((part) => part.text).join(""), repetitive);
+  assert.equal(capped.filter((part) => part.hit).length, MAX_HIGHLIGHT_MATCHES);
+});
+
+test("toPaintMode narrows known languages and falls back to plain", () => {
+  assert.equal(toPaintMode("json"), "json");
+  assert.equal(toPaintMode("cpp"), "cpp");
+  assert.equal(toPaintMode("rust"), "plain");
+  assert.equal(toPaintMode(null), "plain");
 });

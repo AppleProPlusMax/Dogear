@@ -62,77 +62,54 @@ pub fn init(app: &AppHandle, limit: usize) -> LoadedHistory {
     loaded
 }
 
-/// 保存新增或挪到最前的记录，并顺带删掉超出上限被挤出去的旧记录。
-pub fn save_step(clip: &Clip, removed_ids: &[i64]) {
+fn with_db(label: &str, f: impl FnOnce(&mut Connection) -> Result<(), String>) {
     let Some(lock) = DB.get() else {
         return;
     };
-    let Ok(mut conn) = lock.lock() else {
-        return;
-    };
-    if let Err(err) = save_step_in(&mut conn, clip, removed_ids) {
-        eprintln!("写入历史记录失败: {err}");
+    let mut conn = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Err(err) = f(&mut conn) {
+        eprintln!("{label}: {err}");
     }
 }
 
-/// 同一张图片再次复制时更新时间并排到最前。
+/// 保存新增或挪到最前的记录，并顺带删掉超出上限被挤出去的旧记录。
+pub fn save_step(clip: &Clip, removed_ids: &[i64]) {
+    with_db("写入历史记录失败", |conn| save_step_in(conn, clip, removed_ids));
+}
+
+/// 同一条记录再次复制时更新时间并排到最前。
 pub fn touch_clip(id: i64, created_at: i64, source_app: Option<&str>) {
-    let Some(lock) = DB.get() else {
-        return;
-    };
-    let Ok(conn) = lock.lock() else {
-        return;
-    };
-    if let Err(err) = touch_clip_in(&conn, id, created_at, source_app) {
-        eprintln!("更新历史记录时间失败: {err}");
-    }
+    with_db("更新历史记录时间失败", |conn| {
+        touch_clip_in(conn, id, created_at, source_app)
+    });
 }
 
 pub fn set_pinned(id: i64, pinned: bool) {
-    let Some(lock) = DB.get() else {
-        return;
-    };
-    let Ok(conn) = lock.lock() else {
-        return;
-    };
-    if let Err(err) = conn.execute(
-        "UPDATE clips SET pinned = ?1 WHERE id = ?2",
-        params![if pinned { 1 } else { 0 }, id],
-    ) {
-        eprintln!("更新收藏状态失败: {err}");
-    }
+    with_db("更新收藏状态失败", |conn| {
+        let mut stmt = conn
+            .prepare_cached("UPDATE clips SET pinned = ?1 WHERE id = ?2")
+            .map_err(|err| err.to_string())?;
+        stmt.execute(params![if pinned { 1 } else { 0 }, id])
+            .map_err(|err| err.to_string())?;
+        Ok(())
+    });
 }
 
 pub fn delete_saved(ids: &[i64]) {
     if ids.is_empty() {
         return;
     }
-    let Some(lock) = DB.get() else {
-        return;
-    };
-    let Ok(mut conn) = lock.lock() else {
-        return;
-    };
-    let res = (|| -> Result<(), String> {
+    with_db("删除历史记录失败", |conn| {
         let tx = conn.transaction().map_err(|err| err.to_string())?;
         delete_ids(&tx, ids)?;
         tx.commit().map_err(|err| err.to_string())
-    })();
-    if let Err(err) = res {
-        eprintln!("删除历史记录失败: {err}");
-    }
+    });
 }
 
 pub fn update_ocr(id: i64, status: &str, text: Option<&str>, lang: Option<&str>) {
-    let Some(lock) = DB.get() else {
-        return;
-    };
-    let Ok(conn) = lock.lock() else {
-        return;
-    };
-    if let Err(err) = update_ocr_in(&conn, id, status, text, lang) {
-        eprintln!("更新历史 OCR 状态失败: {err}");
-    }
+    with_db("更新历史 OCR 状态失败", |conn| {
+        update_ocr_in(conn, id, status, text, lang)
+    });
 }
 
 fn db_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -232,7 +209,7 @@ fn load_and_prune(
     let all = query_all(conn)?;
     let mut clips = Vec::new();
     let mut stale_ids = Vec::new();
-    let mut present = Vec::new();
+    let mut unpinned_kept = 0usize;
 
     for clip in all {
         if check_image_files && clip.kind == "image" {
@@ -245,12 +222,6 @@ fn load_and_prune(
                 continue;
             }
         }
-        present.push(clip);
-    }
-
-    let mut unpinned_kept = 0usize;
-
-    for clip in present {
         let keep = if clip.pinned {
             true
         } else if unpinned_kept < limit {
@@ -328,28 +299,32 @@ fn query_all(conn: &Connection) -> Result<Vec<Clip>, String> {
 
 fn save_step_in(conn: &mut Connection, clip: &Clip, removed_ids: &[i64]) -> Result<(), String> {
     let tx = conn.transaction().map_err(|err| err.to_string())?;
-    tx.execute(
-        "INSERT INTO clips (
-            id, content, created_at, kind, language,
-            file_path, thumb_path, hash, width, height,
-            ocr_status, ocr_text, ocr_lang, pinned, source_app
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
-        ON CONFLICT(id) DO UPDATE SET
-            content = excluded.content,
-            created_at = excluded.created_at,
-            kind = excluded.kind,
-            language = excluded.language,
-            file_path = excluded.file_path,
-            thumb_path = excluded.thumb_path,
-            hash = excluded.hash,
-            width = excluded.width,
-            height = excluded.height,
-            ocr_status = excluded.ocr_status,
-            ocr_text = excluded.ocr_text,
-            ocr_lang = excluded.ocr_lang,
-            pinned = excluded.pinned,
-            source_app = excluded.source_app",
-        params![
+    {
+        let mut stmt = tx
+            .prepare_cached(
+                "INSERT INTO clips (
+                    id, content, created_at, kind, language,
+                    file_path, thumb_path, hash, width, height,
+                    ocr_status, ocr_text, ocr_lang, pinned, source_app
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                ON CONFLICT(id) DO UPDATE SET
+                    content = excluded.content,
+                    created_at = excluded.created_at,
+                    kind = excluded.kind,
+                    language = excluded.language,
+                    file_path = excluded.file_path,
+                    thumb_path = excluded.thumb_path,
+                    hash = excluded.hash,
+                    width = excluded.width,
+                    height = excluded.height,
+                    ocr_status = excluded.ocr_status,
+                    ocr_text = excluded.ocr_text,
+                    ocr_lang = excluded.ocr_lang,
+                    pinned = excluded.pinned,
+                    source_app = excluded.source_app",
+            )
+            .map_err(|err| err.to_string())?;
+        stmt.execute(params![
             clip.id,
             clip.content,
             clip.created_at,
@@ -365,20 +340,22 @@ fn save_step_in(conn: &mut Connection, clip: &Clip, removed_ids: &[i64]) -> Resu
             clip.ocr_lang,
             if clip.pinned { 1 } else { 0 },
             clip.source_app,
-        ],
-    )
-    .map_err(|err| err.to_string())?;
+        ])
+        .map_err(|err| err.to_string())?;
+    }
 
     delete_ids(&tx, removed_ids)?;
     tx.commit().map_err(|err| err.to_string())
 }
 
 fn touch_clip_in(conn: &Connection, id: i64, created_at: i64, source_app: Option<&str>) -> Result<(), String> {
-    conn.execute(
-        "UPDATE clips SET created_at = ?1, source_app = COALESCE(?2, source_app) WHERE id = ?3",
-        params![created_at, source_app, id],
-    )
-    .map_err(|err| err.to_string())?;
+    let mut stmt = conn
+        .prepare_cached(
+            "UPDATE clips SET created_at = ?1, source_app = COALESCE(?2, source_app) WHERE id = ?3",
+        )
+        .map_err(|err| err.to_string())?;
+    stmt.execute(params![created_at, source_app, id])
+        .map_err(|err| err.to_string())?;
     Ok(())
 }
 
@@ -389,11 +366,13 @@ fn update_ocr_in(
     text: Option<&str>,
     lang: Option<&str>,
 ) -> Result<(), String> {
-    conn.execute(
-        "UPDATE clips SET ocr_status = ?1, ocr_text = ?2, ocr_lang = ?3 WHERE id = ?4",
-        params![status, text, lang, id],
-    )
-    .map_err(|err| err.to_string())?;
+    let mut stmt = conn
+        .prepare_cached(
+            "UPDATE clips SET ocr_status = ?1, ocr_text = ?2, ocr_lang = ?3 WHERE id = ?4",
+        )
+        .map_err(|err| err.to_string())?;
+    stmt.execute(params![status, text, lang, id])
+        .map_err(|err| err.to_string())?;
     Ok(())
 }
 

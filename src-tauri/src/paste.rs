@@ -235,7 +235,7 @@ fn paste_into(app: AppHandle, data: Payload, hwnd: isize) -> Result<(), String> 
     // 趁本窗口仍持有前景锁时把前景权移交给目标进程，再临时藏起面板，避免先隐藏后失权导致跨窗粘贴失败。
     if let Some(state) = app.try_state::<Mutex<AppState>>() {
         if let Ok(mut guard) = state.lock() {
-            guard.ignore_blur_until = crate::state::now_ms() + 500;
+            guard.extend_ignore_blur(Duration::from_millis(500));
         }
     }
     let target = HWND(hwnd as *mut std::ffi::c_void);
@@ -278,15 +278,7 @@ fn target_pid(hwnd: isize) -> u32 {
 
 /// 切到目标窗口。不用 AttachThreadInput：那会和界面线程的消息循环卡在一起。
 unsafe fn focus_for_paste(target: HWND) -> bool {
-    let show = show_command(IsIconic(target).as_bool());
-    let _ = ShowWindow(target, show);
-    // 只松开 Alt，不按下。按下一整下会打开目标程序的菜单。
-    for tap in foreground_unlock_taps() {
-        let flags = if tap.key_up { KEYEVENTF_KEYUP } else { Default::default() };
-        keybd_event(tap.vk, 0, flags, 0);
-    }
-    let _ = SetForegroundWindow(target);
-    let _ = BringWindowToTop(target);
+    focus_window(target);
     thread::sleep(Duration::from_millis(40));
     if GetForegroundWindow() == target {
         return true;

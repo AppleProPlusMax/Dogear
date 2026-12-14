@@ -1,7 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { AppLocale } from "./i18n";
 
+export type { AppLocale };
 export type ClipKind = "text" | "link" | "code" | "image";
 export type OcrStatus = "none" | "pending" | "done" | "empty" | "failed";
+export type CodeView = "pretty" | "compact" | "raw";
 
 export interface Clip {
   id: number;
@@ -46,15 +49,15 @@ export function listClips(): Promise<Clip[]> {
   return invoke("list_clips");
 }
 
-export function pasteClip(id: number, asText = false, view = "raw"): Promise<void> {
+export function pasteClip(id: number, asText = false, view: CodeView = "raw"): Promise<void> {
   return invoke("paste_clip", { id, asText, view });
 }
 
-export function copyClip(id: number, asText = false, view = "raw"): Promise<void> {
+export function copyClip(id: number, asText = false, view: CodeView = "raw"): Promise<void> {
   return invoke("copy_clip", { id, asText, view });
 }
 
-export function previewCode(id: number, view: string): Promise<string> {
+export function previewCode(id: number, view: CodeView): Promise<string> {
   return invoke("preview_code", { id, view });
 }
 
@@ -147,7 +150,6 @@ export function getEffectState(): Promise<EffectState> {
 
 export type ThemePreference = "system" | "light" | "dark";
 export type WindowPosition = "cursor" | "center" | "bottom-right" | "remember";
-export type AppLocale = "zh-CN" | "en";
 
 export interface Settings {
   summonShortcut: string;

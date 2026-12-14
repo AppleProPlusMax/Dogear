@@ -177,6 +177,8 @@ impl BackBuffer {
 }
 
 struct Overlay {
+    origin_x: i32,
+    origin_y: i32,
     width: i32,
     height: i32,
     is_en: bool,
@@ -185,6 +187,8 @@ struct Overlay {
     dim_pixels: Vec<u32>,
     back_dc: HDC,
     back_buf: RefCell<BackBuffer>,
+    // 复用高频 WM_MOUSEMOVE 合并点切片，避免 1000Hz 鼠标下每帧堆分配。
+    move_scratch: RefCell<Vec<(i32, i32)>>,
     // 缓存尺寸徽章与悬停提示字体句柄 `(font_px, HFONT)`，避免高频拖拽/悬停每帧重复 CreateFontW/DeleteObject。
     badge_font: Cell<(i32, isize)>,
     tooltip_font: Cell<(i32, isize)>,
@@ -292,7 +296,7 @@ fn restore_panel(app: &AppHandle, plan: &CapturePlan) {
             guard.capture_active = false;
             if plan.on_screen {
                 // 截图层关掉时还会再送一次失焦，留出时间，避免弹出层刚回来又被收起。
-                guard.ignore_blur_until = crate::state::now_ms() + 800;
+                guard.extend_ignore_blur(std::time::Duration::from_millis(800));
             }
         }
     }
@@ -367,26 +371,34 @@ unsafe fn select_and_edit(
         return Err("无法读取屏幕".into());
     }
     let back_dc = CreateCompatibleDC(Some(screen_dc));
+    // back_dc 已创建，立刻释放桌面 DC，不在整个交互消息循环里长期占用系统 DC。
+    ReleaseDC(None, screen_dc);
     if back_dc.is_invalid() {
-        ReleaseDC(None, screen_dc);
         return Err("无法准备截图画布".into());
     }
     let header = dib_header(width, height);
     let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-    let dib = CreateDIBSection(
+    let dib = match CreateDIBSection(
         Some(back_dc),
         &header,
         DIB_RGB_COLORS,
         &mut bits,
         None,
         0,
-    );
-    if dib.is_err() || bits.is_null() {
-        let _ = DeleteDC(back_dc);
-        ReleaseDC(None, screen_dc);
-        return Err("无法创建截图画布".into());
-    }
-    let dib = dib.unwrap_or_default();
+    ) {
+        Ok(h) if !h.is_invalid() && !bits.is_null() => h,
+        Ok(h) => {
+            if !h.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(h.0));
+            }
+            let _ = DeleteDC(back_dc);
+            return Err("无法创建截图画布".into());
+        }
+        Err(_) => {
+            let _ = DeleteDC(back_dc);
+            return Err("无法创建截图画布".into());
+        }
+    };
     let prev_bmp = SelectObject(back_dc, HGDIOBJ(dib.0));
 
     let back_pixels = bits as *mut u32;
@@ -394,6 +406,8 @@ unsafe fn select_and_edit(
     std::slice::from_raw_parts_mut(back_pixels, total_pixels).copy_from_slice(&dim_pixels);
 
     let overlay = Box::new(Overlay {
+        origin_x,
+        origin_y,
         width,
         height,
         is_en,
@@ -405,6 +419,7 @@ unsafe fn select_and_edit(
             ptr: back_pixels,
             len: total_pixels,
         }),
+        move_scratch: RefCell::new(Vec::with_capacity(16)),
         badge_font: Cell::new((0, 0)),
         tooltip_font: Cell::new((0, 0)),
         edit_hwnd: Cell::new(0),
@@ -455,7 +470,6 @@ unsafe fn select_and_edit(
             SelectObject(back_dc, prev_bmp);
             let _ = DeleteObject(HGDIOBJ(dib.0));
             let _ = DeleteDC(back_dc);
-            ReleaseDC(None, screen_dc);
             return Err(err.to_string());
         }
     };
@@ -483,7 +497,6 @@ unsafe fn select_and_edit(
     SelectObject(back_dc, prev_bmp);
     let _ = DeleteObject(HGDIOBJ(dib.0));
     let _ = DeleteDC(back_dc);
-    ReleaseDC(None, screen_dc);
     Ok(result)
 }
 
@@ -499,7 +512,7 @@ impl Overlay {
             .clamp(1.0, 2.5)
     }
 
-    fn copy_rect_from_dim(&self, rect: RectI) {
+    fn copy_rect_from_src(&self, src: &[u32], rect: RectI) {
         let stride = self.width as usize;
         let x0 = rect.x.max(0) as usize;
         let x1 = rect.right().min(self.width) as usize;
@@ -512,27 +525,17 @@ impl Overlay {
             for y in y0..y1 {
                 let start = y * stride + x0;
                 let end = y * stride + x1;
-                buf[start..end].copy_from_slice(&self.dim_pixels[start..end]);
+                buf[start..end].copy_from_slice(&src[start..end]);
             }
         });
     }
 
+    fn copy_rect_from_dim(&self, rect: RectI) {
+        self.copy_rect_from_src(&self.dim_pixels, rect);
+    }
+
     fn copy_rect_from_base(&self, sel: RectI) {
-        let stride = self.width as usize;
-        let x0 = sel.x.max(0) as usize;
-        let x1 = sel.right().min(self.width) as usize;
-        let y0 = sel.y.max(0) as usize;
-        let y1 = sel.bottom().min(self.height) as usize;
-        if x0 >= x1 || y0 >= y1 {
-            return;
-        }
-        self.with_back_buf(|buf| {
-            for y in y0..y1 {
-                let start = y * stride + x0;
-                let end = y * stride + x1;
-                buf[start..end].copy_from_slice(&self.base_pixels[start..end]);
-            }
-        });
+        self.copy_rect_from_src(&self.base_pixels, sel);
     }
 
     fn copy_sel_to_vec(&self, sel: RectI, out: &mut Vec<u32>) {
@@ -642,21 +645,28 @@ impl Overlay {
         }
     }
 
+    unsafe fn cached_font(
+        slot: &Cell<(i32, isize)>,
+        font_px: i32,
+        semibold: bool,
+    ) -> Option<HFONT> {
+        let (cached_px, cached_raw) = slot.get();
+        if cached_px == font_px && cached_raw != 0 {
+            return Some(HFONT(cached_raw as *mut core::ffi::c_void));
+        }
+        if cached_raw != 0 {
+            let _ = DeleteObject(HGDIOBJ(cached_raw as *mut core::ffi::c_void));
+            slot.set((0, 0));
+        }
+        let new_font = create_ui_font(font_px, semibold)?;
+        slot.set((font_px, new_font.0 as isize));
+        Some(new_font)
+    }
+
     unsafe fn draw_badge_text_cached(&self, badge: RectI, text: &str, scale: f32) {
         let font_px = (12.0 * scale.clamp(1.0, 2.5)).round().max(11.0) as i32;
-        let (cached_px, cached_raw) = self.badge_font.get();
-        let font = if cached_px == font_px && cached_raw != 0 {
-            HFONT(cached_raw as *mut core::ffi::c_void)
-        } else {
-            if cached_raw != 0 {
-                let _ = DeleteObject(HGDIOBJ(cached_raw as *mut core::ffi::c_void));
-                self.badge_font.set((0, 0));
-            }
-            let Some(new_font) = create_ui_font(font_px, true) else {
-                return;
-            };
-            self.badge_font.set((font_px, new_font.0 as isize));
-            new_font
+        let Some(font) = Self::cached_font(&self.badge_font, font_px, true) else {
+            return;
         };
         let old = SelectObject(self.back_dc, HGDIOBJ(font.0));
         let _ = SetBkMode(self.back_dc, TRANSPARENT);
@@ -1510,18 +1520,7 @@ impl Overlay {
         let label = capture_draw::button_tooltip(action, self.is_en);
         let s = layout.scale;
         let font_px = (12.0 * s).round().max(11.0) as i32;
-        let (cached_px, cached_raw) = self.tooltip_font.get();
-        let font = if cached_px == font_px && cached_raw != 0 {
-            HFONT(cached_raw as *mut core::ffi::c_void)
-        } else {
-            if cached_raw != 0 {
-                let _ = DeleteObject(HGDIOBJ(cached_raw as *mut core::ffi::c_void));
-                self.tooltip_font.set((0, 0));
-            }
-            let new_font = create_ui_font(font_px, false)?;
-            self.tooltip_font.set((font_px, new_font.0 as isize));
-            new_font
-        };
+        let font = Self::cached_font(&self.tooltip_font, font_px, false)?;
         let old = SelectObject(self.back_dc, HGDIOBJ(font.0));
         let mut wide = to_wide(label);
         let mut measure = RECT::default();
@@ -1859,6 +1858,8 @@ impl Overlay {
             let text_cr = rgb_to_colorref(color);
             let bg_cr = rgb_to_colorref(bg_rgb);
 
+            let mut font_update: Option<(HWND, HFONT, HFONT)> = None;
+            let edit_hwnd = tb.hwnd;
             unsafe {
                 let new_brush = CreateSolidBrush(COLORREF(bg_cr));
                 let old_brush = tb.bg_brush;
@@ -1887,20 +1888,25 @@ impl Overlay {
                             tb.max_w = nmax_w;
                             tb.max_h = nmax_h;
                         }
-                        SendMessageW(
-                            tb.hwnd,
-                            WM_SETFONT,
-                            Some(WPARAM(new_font.0 as usize)),
-                            Some(LPARAM(1)),
-                        );
-                        let _ = DeleteObject(HGDIOBJ(old_font.0));
+                        font_update = Some((edit_hwnd, new_font, old_font));
                     }
                 }
-                let _ = InvalidateRect(Some(tb.hwnd), None, true);
             }
-            true
+            Some((edit_hwnd, font_update))
         };
-        if updated {
+        if let Some((edit_hwnd, font_update)) = updated {
+            unsafe {
+                if let Some((eh, new_font, old_font)) = font_update {
+                    SendMessageW(
+                        eh,
+                        WM_SETFONT,
+                        Some(WPARAM(new_font.0 as usize)),
+                        Some(LPARAM(1)),
+                    );
+                    let _ = DeleteObject(HGDIOBJ(old_font.0));
+                }
+                let _ = InvalidateRect(Some(edit_hwnd), None, true);
+            }
             let resized = self.resize_text_box_to_content(parent);
             if !resized {
                 if let Some((h, x, y, w, bh)) = moved_box {
@@ -2040,6 +2046,48 @@ impl Overlay {
         }
     }
 
+    fn handle_cursor(handle: DragHandle) -> PCWSTR {
+        match handle {
+            DragHandle::NW | DragHandle::SE => IDC_SIZENWSE,
+            DragHandle::NE | DragHandle::SW => IDC_SIZENESW,
+            DragHandle::N | DragHandle::S => IDC_SIZENS,
+            DragHandle::E | DragHandle::W => IDC_SIZEWE,
+            DragHandle::Move => IDC_SIZEALL,
+        }
+    }
+
+    fn cancel_step(&self, hwnd: HWND) {
+        if self.destroy_text_box(false) {
+            unsafe {
+                let _ = SetFocus(Some(hwnd));
+            }
+            self.render_full(hwnd);
+            return;
+        }
+        let cancelled_op = self
+            .state
+            .try_borrow_mut()
+            .map(|mut st| {
+                if matches!(st.active_op, ActiveOp::Drawing(_)) {
+                    st.active_op = ActiveOp::None;
+                    st.prev_live_dirty = None;
+                    st.live_stroke_mask.clear();
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if cancelled_op {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            self.render_full(hwnd);
+            return;
+        }
+        self.cancel();
+    }
+
     fn update_cursor(&self, px: i32, py: i32) {
         let cursor_id = {
             let Ok(st) = self.state.try_borrow() else {
@@ -2047,39 +2095,37 @@ impl Overlay {
             };
             match st.phase {
                 Phase::Idle | Phase::Selecting { .. } => IDC_CROSS,
-                Phase::Editing => {
-                    if let Some(ref tb) = st.toolbar {
-                        if tb.hit(px, py).is_some() {
-                            IDC_HAND
-                        } else if tb.hit_bar(px, py) {
-                            IDC_ARROW
-                        } else if let Some(sel) = st.selection {
-                            let scale = self.current_scale(sel);
-                            if st.tool == Tool::Select {
-                                match capture_draw::hit_handle(sel, px, py, scale, true) {
-                                    Some(DragHandle::NW | DragHandle::SE) => IDC_SIZENWSE,
-                                    Some(DragHandle::NE | DragHandle::SW) => IDC_SIZENESW,
-                                    Some(DragHandle::N | DragHandle::S) => IDC_SIZENS,
-                                    Some(DragHandle::E | DragHandle::W) => IDC_SIZEWE,
-                                    Some(DragHandle::Move) => IDC_SIZEALL,
-                                    None => IDC_ARROW,
-                                }
-                            } else if sel.contains(px, py) {
-                                if st.tool == Tool::Text {
-                                    IDC_IBEAM
+                Phase::Editing => match st.active_op {
+                    ActiveOp::Adjusting { handle, .. } => Self::handle_cursor(handle),
+                    ActiveOp::Drawing(_) => IDC_CROSS,
+                    ActiveOp::None => {
+                        if let Some(ref tb) = st.toolbar {
+                            if tb.hit(px, py).is_some() {
+                                IDC_HAND
+                            } else if tb.hit_bar(px, py) {
+                                IDC_ARROW
+                            } else if let Some(sel) = st.selection {
+                                let scale = self.current_scale(sel);
+                                if st.tool == Tool::Select {
+                                    capture_draw::hit_handle(sel, px, py, scale, true)
+                                        .map_or(IDC_ARROW, Self::handle_cursor)
+                                } else if sel.contains(px, py) {
+                                    if st.tool == Tool::Text {
+                                        IDC_IBEAM
+                                    } else {
+                                        IDC_CROSS
+                                    }
                                 } else {
-                                    IDC_CROSS
+                                    IDC_ARROW
                                 }
                             } else {
-                                IDC_ARROW
+                                IDC_CROSS
                             }
                         } else {
                             IDC_CROSS
                         }
-                    } else {
-                        IDC_CROSS
                     }
-                }
+                },
             }
         };
         unsafe {
@@ -2208,40 +2254,14 @@ unsafe extern "system" fn wnd_proc(
             }
             let mut pt = windows::Win32::Foundation::POINT::default();
             if windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt).is_ok() {
-                let origin_x = GetSystemMetrics(SM_XVIRTUALSCREEN);
-                let origin_y = GetSystemMetrics(SM_YVIRTUALSCREEN);
-                overlay.update_cursor(pt.x - origin_x, pt.y - origin_y);
+                overlay.update_cursor(pt.x - overlay.origin_x, pt.y - overlay.origin_y);
                 return LRESULT(1);
             }
         }
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
             if vk == VK_ESCAPE.0 {
-                if overlay.destroy_text_box(false) {
-                    let _ = SetFocus(Some(hwnd));
-                    overlay.render_full(hwnd);
-                    return LRESULT(0);
-                }
-                let cancelled_op = overlay
-                    .state
-                    .try_borrow_mut()
-                    .map(|mut st| {
-                        if matches!(st.active_op, ActiveOp::Drawing(_)) {
-                            st.active_op = ActiveOp::None;
-                            st.prev_live_dirty = None;
-                            st.live_stroke_mask.clear();
-                            true
-                        } else {
-                            false
-                        }
-                    })
-                    .unwrap_or(false);
-                if cancelled_op {
-                    let _ = ReleaseCapture();
-                    overlay.render_full(hwnd);
-                    return LRESULT(0);
-                }
-                overlay.cancel();
+                overlay.cancel_step(hwnd);
                 return LRESULT(0);
             }
             if vk == VK_RETURN.0 {
@@ -2270,31 +2290,7 @@ unsafe extern "system" fn wnd_proc(
             }
         }
         WM_RBUTTONDOWN => {
-            if overlay.destroy_text_box(false) {
-                let _ = SetFocus(Some(hwnd));
-                overlay.render_full(hwnd);
-                return LRESULT(0);
-            }
-            let cancelled_op = overlay
-                .state
-                .try_borrow_mut()
-                .map(|mut st| {
-                    if matches!(st.active_op, ActiveOp::Drawing(_)) {
-                        st.active_op = ActiveOp::None;
-                        st.prev_live_dirty = None;
-                        st.live_stroke_mask.clear();
-                        true
-                    } else {
-                        false
-                    }
-                })
-                .unwrap_or(false);
-            if cancelled_op {
-                let _ = ReleaseCapture();
-                overlay.render_full(hwnd);
-                return LRESULT(0);
-            }
-            overlay.cancel();
+            overlay.cancel_step(hwnd);
             return LRESULT(0);
         }
         WM_LBUTTONDBLCLK => {
@@ -2496,8 +2492,11 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSEMOVE => {
             let (px, py) = client_point(lparam);
             // 若队列里没有待处理的鼠标按下/松开消息，合并堆积的 WM_MOUSEMOVE，
-            // 避免高回报率鼠标下滞后，同时保留画笔全部中间轨迹点。
-            let mut move_pts = Vec::with_capacity(8);
+            // 避免高回报率鼠标下滞后，同时复用 scratch 缓冲保留画笔全部中间轨迹点。
+            let Ok(mut move_pts) = overlay.move_scratch.try_borrow_mut() else {
+                return LRESULT(0);
+            };
+            move_pts.clear();
             move_pts.push((px, py));
             let mut probe = MSG::default();
             if !PeekMessageW(&mut probe, Some(hwnd), WM_LBUTTONDOWN, WM_LBUTTONUP, PM_NOREMOVE)
@@ -2566,7 +2565,7 @@ unsafe extern "system" fn wnd_proc(
                                         | Annotation::Highlighter { points, .. } => {
                                             let scale = overlay.current_scale(sel);
                                             let old_len = points.len();
-                                            for &(mx, my) in &move_pts {
+                                            for &(mx, my) in move_pts.iter() {
                                                 let cx = mx.clamp(sel.x, max_x);
                                                 let cy = my.clamp(sel.y, max_y);
                                                 if points.last().is_none_or(|&prev| {
@@ -2585,16 +2584,23 @@ unsafe extern "system" fn wnd_proc(
                                                 Some(MoveAction::None)
                                             }
                                         }
-                                        Annotation::Mosaic { points, .. } => {
+                                        Annotation::Mosaic { points, block, .. } => {
+                                            let min_step = (*block / 3).max(2);
+                                            let min_step_sq = min_step * min_step;
                                             let mut seg_pts =
                                                 Vec::with_capacity(move_pts.len() + 1);
                                             if let Some(&prev) = points.last() {
                                                 seg_pts.push(prev);
                                             }
-                                            for &(mx, my) in &move_pts {
+                                            for &(mx, my) in move_pts.iter() {
                                                 let cx = mx.clamp(sel.x, max_x);
                                                 let cy = my.clamp(sel.y, max_y);
-                                                if points.last() != Some(&(cx, cy)) {
+                                                let should_push = points.last().is_none_or(|&(px, py)| {
+                                                    let dx = cx - px;
+                                                    let dy = cy - py;
+                                                    dx * dx + dy * dy >= min_step_sq
+                                                });
+                                                if should_push {
                                                     points.push((cx, cy));
                                                     seg_pts.push((cx, cy));
                                                 }
@@ -2646,6 +2652,8 @@ unsafe extern "system" fn wnd_proc(
             } else {
                 MoveAction::None
             };
+
+            drop(move_pts);
 
             match action {
                 MoveAction::SelectingFast => overlay.render_selecting_fast(hwnd),
@@ -2805,10 +2813,6 @@ fn to_wide(text: &str) -> Vec<u16> {
     text.encode_utf16().collect()
 }
 
-fn to_wide_null(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
 unsafe fn read_window_text(hwnd: HWND) -> String {
     let len = GetWindowTextLengthW(hwnd);
     if len <= 0 {
@@ -2823,7 +2827,6 @@ unsafe fn read_window_text(hwnd: HWND) -> String {
 }
 
 unsafe fn create_ui_font(pixel_height: i32, semibold: bool) -> Option<HFONT> {
-    let face = to_wide_null("Microsoft YaHei UI");
     let weight = if semibold { FW_SEMIBOLD.0 } else { FW_NORMAL.0 } as i32;
     let font = CreateFontW(
         -pixel_height.max(10),
@@ -2839,7 +2842,7 @@ unsafe fn create_ui_font(pixel_height: i32, semibold: bool) -> Option<HFONT> {
         CLIP_DEFAULT_PRECIS,
         CLEARTYPE_QUALITY,
         (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
-        PCWSTR(face.as_ptr()),
+        w!("Microsoft YaHei UI"),
     );
     if font.is_invalid() {
         None

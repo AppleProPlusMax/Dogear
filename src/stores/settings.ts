@@ -14,6 +14,7 @@ import {
   type WindowPosition,
 } from "../api";
 import { applyLocale } from "../i18n";
+import { errorMessage, isTauri } from "../utils/runtime";
 
 const defaults: Settings = {
   summonShortcut: "Alt+V",
@@ -35,10 +36,6 @@ const defaults: Settings = {
 
 export type ShortcutField = "summon" | "capture";
 
-function message(err: unknown) {
-  return err instanceof Error ? err.message : String(err);
-}
-
 export function applyTheme(theme: string) {
   const root = document.documentElement;
   if (theme === "light" || theme === "dark") root.dataset.theme = theme;
@@ -46,7 +43,7 @@ export function applyTheme(theme: string) {
 }
 
 export const useSettingsStore = defineStore("settings", () => {
-  const settings = ref<Settings>({ ...defaults });
+  const settings = ref<Settings>({ ...defaults, ignoredApps: [] });
   const capturing = ref<ShortcutField | null>(null);
   const error = ref("");
   const guideOpen = ref(false);
@@ -54,35 +51,36 @@ export const useSettingsStore = defineStore("settings", () => {
   let listening = false;
   let captureSession = 0;
   let committingCapture = false;
-  let updateSeq = 0;
   let updateChain: Promise<void> = Promise.resolve();
 
+  function applySettings(next: Settings) {
+    settings.value = next;
+    applyTheme(next.theme);
+    applyLocale(next.language);
+  }
+
   watch(guideOpen, (open) => {
-    if (!("__TAURI_INTERNALS__" in window)) return;
+    if (!isTauri()) return;
     void setGuideOpen(open).catch(() => {});
   });
 
   async function load() {
     if (!loaded) {
       try {
-        settings.value = await getSettings();
-        applyTheme(settings.value.theme);
-        applyLocale(settings.value.language);
+        applySettings(await getSettings());
         guideOpen.value = !settings.value.guideSeen;
         loaded = true;
       } catch (err) {
-        error.value = message(err);
+        error.value = errorMessage(err);
       }
     }
-    if (!listening && "__TAURI_INTERNALS__" in window) {
+    if (!listening && isTauri()) {
       listening = true;
       const stops: (() => void)[] = [];
       try {
         stops.push(
           await listen<Settings>("settings-changed", (event) => {
-            settings.value = event.payload;
-            applyTheme(event.payload.theme);
-            applyLocale(event.payload.language);
+            applySettings(event.payload);
           }),
         );
         stops.push(
@@ -95,7 +93,7 @@ export const useSettingsStore = defineStore("settings", () => {
       } catch (err) {
         for (const stop of stops) stop();
         listening = false;
-        error.value = message(err);
+        error.value = errorMessage(err);
       }
     }
   }
@@ -105,16 +103,10 @@ export const useSettingsStore = defineStore("settings", () => {
       const patch = typeof patchOrBuilder === "function" ? patchOrBuilder(settings.value) : patchOrBuilder;
       if (!patch) return;
       error.value = "";
-      const seq = ++updateSeq;
       try {
-        const next = await updateSettings(patch);
-        if (seq === updateSeq) {
-          settings.value = next;
-          applyTheme(next.theme);
-          applyLocale(next.language);
-        }
+        applySettings(await updateSettings(patch));
       } catch (err) {
-        error.value = message(err);
+        error.value = errorMessage(err);
         throw err;
       }
     };
@@ -146,14 +138,14 @@ export const useSettingsStore = defineStore("settings", () => {
     const session = ++captureSession;
     error.value = "";
     capturing.value = field;
-    if (!("__TAURI_INTERNALS__" in window)) return;
+    if (!isTauri()) return;
     try {
       await beginShortcutCapture();
       if (session !== captureSession) return;
     } catch (err) {
       if (session === captureSession) {
         capturing.value = null;
-        error.value = message(err);
+        error.value = errorMessage(err);
       }
     }
   }
@@ -170,11 +162,11 @@ export const useSettingsStore = defineStore("settings", () => {
       await update(patch);
       if (session === captureSession) {
         capturing.value = null;
-        if ("__TAURI_INTERNALS__" in window) {
+        if (isTauri()) {
           try {
             await endShortcutCapture();
           } catch (err) {
-            error.value = message(err);
+            error.value = errorMessage(err);
             throw err;
           }
         }
@@ -188,11 +180,11 @@ export const useSettingsStore = defineStore("settings", () => {
     captureSession += 1;
     capturing.value = null;
     error.value = "";
-    if (!("__TAURI_INTERNALS__" in window)) return;
+    if (!isTauri()) return;
     try {
       await endShortcutCapture();
     } catch (err) {
-      error.value = message(err);
+      error.value = errorMessage(err);
     }
   }
 

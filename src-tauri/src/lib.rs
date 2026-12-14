@@ -42,13 +42,17 @@ async fn update_settings(app: tauri::AppHandle, patch: settings::SettingsPatch) 
 }
 
 #[tauri::command]
-fn begin_shortcut_capture(app: tauri::AppHandle) -> Result<(), String> {
-    settings::begin_shortcut_capture(&app)
+async fn begin_shortcut_capture(app: tauri::AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || settings::begin_shortcut_capture(&app))
+        .await
+        .map_err(|_| "开始录制快捷键被中断".to_string())?
 }
 
 #[tauri::command]
-fn end_shortcut_capture(app: tauri::AppHandle) -> Result<(), String> {
-    settings::end_shortcut_capture(&app)
+async fn end_shortcut_capture(app: tauri::AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || settings::end_shortcut_capture(&app))
+        .await
+        .map_err(|_| "结束录制快捷键被中断".to_string())?
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -140,16 +144,16 @@ pub fn run() {
                     let Some(state) = blur_handle.try_state::<Mutex<AppState>>() else {
                         return;
                     };
-                    let (until, auto_hide, capturing) = state
+                    let (in_grace, auto_hide, capturing) = state
                         .lock()
                         .map(|guard| {
                             (
-                                guard.ignore_blur_until,
+                                guard.blur_grace_active(),
                                 guard.settings.auto_hide,
                                 guard.capture_active,
                             )
                         })
-                        .unwrap_or((0, false, false));
+                        .unwrap_or((false, false, false));
                     // 截图层会抢走焦点。自动隐藏开着时，这次失焦不能当成用户离开。
                     if capturing {
                         panel::release_escape(&blur_handle);
@@ -157,7 +161,7 @@ pub fn run() {
                     }
                     // 失焦后记录新的外部前台窗口，保证常驻模式切回来时仍能自动粘贴到目标应用。
                     panel::capture_foreground(&state);
-                    let past_grace = state::now_ms() >= until;
+                    let past_grace = !in_grace;
                     if !auto_hide {
                         panel::release_escape(&blur_handle);
                         if past_grace {

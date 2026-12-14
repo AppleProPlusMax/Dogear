@@ -2,7 +2,7 @@
 import { hidePanel, minimizePanel } from "../api";
 import { useSettingsStore } from "../stores/settings";
 
-import { useI18n } from "../i18n";
+import { useI18n } from "../composables/useI18n";
 
 const settings = useSettingsStore();
 const { t } = useI18n();

@@ -8,6 +8,7 @@
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
   --panel: rgba(250, 250, 252, 0.7);
   --panel-border: rgba(255, 255, 255, 0.75);
+  --panel-highlight: rgba(255, 255, 255, 0.35);
   --panel-solid: #f6f6f8;
   --text: #1d1d1f;
   --text-2: rgba(60, 60, 67, 0.72);
@@ -39,6 +40,7 @@
 html[data-theme="dark"] {
   --panel: rgba(34, 35, 42, 0.66);
   --panel-border: rgba(255, 255, 255, 0.1);
+  --panel-highlight: rgba(255, 255, 255, 0.06);
   --panel-solid: #1f2026;
   --text: #f5f5f7;
   --text-2: rgba(235, 235, 245, 0.62);
@@ -71,6 +73,7 @@ html[data-theme="dark"] {
   html:not([data-theme="light"]) {
     --panel: rgba(34, 35, 42, 0.66);
     --panel-border: rgba(255, 255, 255, 0.1);
+    --panel-highlight: rgba(255, 255, 255, 0.06);
     --panel-solid: #1f2026;
     --text: #f5f5f7;
     --text-2: rgba(235, 235, 245, 0.62);
@@ -124,17 +127,27 @@ html[data-theme="dark"][data-effect="solid"] {
   html[data-effect],
   html[data-theme][data-effect] {
     --panel: Canvas;
+    --panel-border: CanvasText;
+    --panel-highlight: transparent;
     --panel-solid: Canvas;
     --text: CanvasText;
     --text-2: CanvasText;
     --text-3: CanvasText;
     --fill: Canvas;
+    --fill-2: Canvas;
+    --sep: CanvasText;
     --accent: Highlight;
+    --accent-soft: Canvas;
+    --accent-ring: Highlight;
     --on-accent: HighlightText;
-    --warn: Highlight;
-    --danger: Highlight;
     --card: Canvas;
     --card-border: CanvasText;
+    --seg-thumb: Canvas;
+    --kbd-bg: Canvas;
+    --kbd-border: CanvasText;
+    --good: Highlight;
+    --warn: Highlight;
+    --danger: Highlight;
     --scrim: transparent;
   }
 }

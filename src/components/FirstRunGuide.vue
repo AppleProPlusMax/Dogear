@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import { useSettingsStore } from "../stores/settings";
 
-import { useI18n } from "../i18n";
+import { useI18n } from "../composables/useI18n";
 
 const settings = useSettingsStore();
 const { t } = useI18n();
@@ -72,9 +72,9 @@ function onGuideKey(event: KeyboardEvent) {
           : 0
         : (currentIndex + (event.shiftKey ? -1 : 1) + focusables.length) % focusables.length;
     focusables[nextIndex].focus();
-  } else if (event.key === "ArrowRight") {
+  } else if (event.key === "ArrowRight" && !last.value) {
     event.preventDefault();
-    next();
+    index.value += 1;
   } else if (event.key === "ArrowLeft" && index.value > 0) {
     event.preventDefault();
     index.value -= 1;
@@ -107,8 +107,8 @@ onUnmounted(() => {
       </div>
       <div class="dots" role="tablist" :aria-label="t('guideSteps')">
         <button
-          v-for="(item, dot) in steps"
-          :key="item.title"
+          v-for="(_, dot) in steps"
+          :key="dot"
           type="button"
           role="tab"
           :aria-selected="dot === index"
@@ -203,6 +203,10 @@ kbd {
   height: 28px;
   border-radius: 999px;
 }
+.dots button:hover {
+  background: var(--fill);
+  color: var(--text);
+}
 .dots button[aria-selected="true"] {
   background: var(--accent-soft);
   color: var(--accent);
@@ -219,8 +223,16 @@ kbd {
   border-radius: var(--r-ctl);
   color: var(--text-2);
 }
+.actions button:hover {
+  background: var(--fill);
+  color: var(--text);
+}
 .actions .pri {
   background: var(--accent);
+  color: var(--on-accent);
+}
+.actions .pri:hover {
+  background: color-mix(in srgb, var(--accent) 88%, var(--text));
   color: var(--on-accent);
 }
 </style>

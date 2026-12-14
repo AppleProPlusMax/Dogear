@@ -104,11 +104,17 @@ pub fn ensure_thumbnail(file_path: &Path, thumb_path: &Path) -> Result<(), Strin
         return Ok(());
     }
     let png = std::fs::read(file_path).map_err(|err| format!("无法读取原图: {err}"))?;
+    if png.len() > MAX_PNG_BYTES {
+        return Err("图片体积过大".into());
+    }
     let decoder = open_decoder(&png)?;
     let width = decoder.PixelWidth().map_err(|err| err.to_string())?;
     let height = decoder.PixelHeight().map_err(|err| err.to_string())?;
     if width == 0 || height == 0 {
         return Err("图片尺寸为 0".into());
+    }
+    if i64::from(width) * i64::from(height) > MAX_PIXELS {
+        return Err("图片像素过大".into());
     }
     if let Some(parent) = thumb_path.parent() {
         std::fs::create_dir_all(parent).map_err(|err| format!("无法创建缩略图目录: {err}"))?;
@@ -128,7 +134,16 @@ pub fn read_as_data_url(path: &Path) -> Result<String, String> {
 
 /// 把一帧 BGRA 像素编码成 PNG。
 pub fn encode(width: u32, height: u32, bgra: &[u8]) -> Result<Vec<u8>, String> {
-    let expected = (width as usize) * (height as usize) * 4;
+    if width == 0 || height == 0 {
+        return Err("图片尺寸为 0".into());
+    }
+    if i64::from(width) * i64::from(height) > MAX_PIXELS {
+        return Err("图片像素过大".into());
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "图片尺寸溢出".to_string())?;
     if bgra.len() < expected {
         return Err("像素数据长度不足".into());
     }
@@ -245,7 +260,7 @@ fn thumbnail_from_decoder(
     encode(target_w, target_h, &bgra)
 }
 
-fn open_decoder(png: &[u8]) -> Result<BitmapDecoder, String> {
+pub(crate) fn open_decoder(png: &[u8]) -> Result<BitmapDecoder, String> {
     let stream = write_stream(png)?;
     BitmapDecoder::CreateAsync(&stream)
         .map_err(|err| err.to_string())?
@@ -620,5 +635,11 @@ mod tests {
         huge[20..24].copy_from_slice(&10_000u32.to_be_bytes());
         let (w, h) = super::png_dimensions(&huge).unwrap();
         assert!(i64::from(w) * i64::from(h) > super::MAX_PIXELS);
+    }
+
+    #[test]
+    fn encode_rejects_zero_dimensions() {
+        assert!(encode(0, 10, &[]).is_err());
+        assert!(encode(10, 0, &[]).is_err());
     }
 }

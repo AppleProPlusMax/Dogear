@@ -196,7 +196,7 @@ fn on_clipboard(app: &AppHandle) {
             if clipboard::is_self_image(&image.hash) {
                 return;
             }
-            record_image(app, &image.png, &image.hash, source);
+            record_image_unchecked(app, &image.png, &image.hash, source);
         }
         ClipboardRead::Ignored => {
             eprintln!("已跳过一条剪切板内容（敏感标记或超出长度上限），未记录正文");
@@ -209,6 +209,10 @@ pub(crate) fn record_image(app: &AppHandle, png: &[u8], hash: &str, source: Opti
     if source.as_deref().is_some_and(|name| source_ignored(app, name)) {
         return;
     }
+    record_image_unchecked(app, png, hash, source);
+}
+
+fn record_image_unchecked(app: &AppHandle, png: &[u8], hash: &str, source: Option<String>) {
     let Some(state) = app.try_state::<Mutex<AppState>>() else {
         return;
     };
@@ -302,26 +306,25 @@ fn touch_existing_image(
     now: i64,
     source: Option<&str>,
 ) -> Option<Clip> {
-    let existing = guard
+    let index = guard
         .clips
-        .iter_mut()
-        .find(|clip| clip.kind == "image" && clip.hash.as_deref() == Some(hash))?;
-    existing.created_at = now;
-    if let Some(name) = source {
-        existing.source_app = Some(name.to_string());
+        .iter()
+        .position(|clip| clip.kind == "image" && clip.hash.as_deref() == Some(hash))?;
+    {
+        let existing = &mut guard.clips[index];
+        existing.created_at = now;
+        if let Some(name) = source {
+            existing.source_app = Some(name.to_string());
+        }
     }
-    let updated = existing.clone();
-    let id = updated.id;
-    guard.clips.retain(|clip| clip.id != id);
-    guard.clips.insert(0, updated.clone());
-    Some(updated)
+    if index > 0 {
+        guard.clips[..=index].rotate_right(1);
+    }
+    guard.clips.first().cloned()
 }
 
 fn record_text(app: &AppHandle, text: String, source: Option<String>) {
     if clipboard::is_self_write(&text) {
-        return;
-    }
-    if source.as_deref().is_some_and(|name| source_ignored(app, name)) {
         return;
     }
     let Some(state) = app.try_state::<Mutex<AppState>>() else {
@@ -335,12 +338,17 @@ fn record_text(app: &AppHandle, text: String, source: Option<String>) {
     let Ok(mut guard) = state.lock() else {
         return;
     };
-    let (step, evicted_hashes) = insert_text(&mut guard, text, now, digest, detected, source);
+    let (step, evicted_hashes, is_duplicate) =
+        insert_text(&mut guard, text, now, digest, detected, source);
     let chars = step.clip.content.chars().count();
     let kind = step.clip.kind.clone();
     drop(guard);
-    crate::storage::save_step(&step.clip, &step.removed_ids);
-    crate::images::remove_hashes(app, &evicted_hashes);
+    if is_duplicate {
+        crate::storage::touch_clip(step.clip.id, now, step.clip.source_app.as_deref());
+    } else {
+        crate::storage::save_step(&step.clip, &step.removed_ids);
+        crate::images::remove_hashes(app, &evicted_hashes);
+    }
     drop(_mutation);
     eprintln!("已记录剪切板文本，长度 {chars} 字，类型 {kind}");
     notify(step);
@@ -353,23 +361,28 @@ fn insert_text(
     digest: String,
     detected: Detection,
     source: Option<String>,
-) -> (ClipStep, Vec<String>) {
+) -> (ClipStep, Vec<String>, bool) {
     if let Some(index) = guard.clips.iter().position(|clip| {
         clip.kind != "image" && clip.hash.as_deref() == Some(digest.as_str()) && clip.content == text
     }) {
-        let mut existing = guard.clips.remove(index);
-        existing.created_at = now;
-        if source.is_some() {
-            existing.source_app = source;
+        {
+            let existing = &mut guard.clips[index];
+            existing.created_at = now;
+            if source.is_some() {
+                existing.source_app = source;
+            }
         }
-        let clip = existing.clone();
-        guard.clips.insert(0, existing);
+        if index > 0 {
+            guard.clips[..=index].rotate_right(1);
+        }
+        let clip = guard.clips[0].clone();
         return (
             ClipStep {
                 clip,
                 removed_ids: Vec::new(),
             },
             Vec::new(),
+            true,
         );
     }
     let mut clip = Clip::text(
@@ -384,7 +397,7 @@ fn insert_text(
     guard.next_id += 1;
     guard.clips.insert(0, clip.clone());
     let (removed_ids, evicted_hashes) = trim_history(guard);
-    (ClipStep { clip, removed_ids }, evicted_hashes)
+    (ClipStep { clip, removed_ids }, evicted_hashes, false)
 }
 
 fn source_ignored(app: &AppHandle, exe: &str) -> bool {
@@ -426,22 +439,14 @@ fn trim_history(guard: &mut AppState) -> (Vec<i64>, Vec<String>) {
         removed.push(guard.clips.remove(index));
         need -= 1;
     }
-    let mut removed_ids = Vec::with_capacity(removed.len());
-    let mut evicted_hashes = Vec::new();
-    for clip in removed {
-        removed_ids.push(clip.id);
-        if clip.kind == "image" {
-            if let Some(hash) = clip.hash {
-                let still_used = guard
-                    .clips
-                    .iter()
-                    .any(|item| item.kind == "image" && item.hash.as_deref() == Some(hash.as_str()));
-                if !still_used {
-                    evicted_hashes.push(hash);
-                }
-            }
-        }
-    }
+    let removed_ids: Vec<i64> = removed.iter().map(|clip| clip.id).collect();
+    let evicted_hashes = state::unused_image_hashes(
+        &guard.clips,
+        removed
+            .iter()
+            .filter(|clip| clip.kind == "image")
+            .filter_map(|clip| clip.hash.as_deref()),
+    );
     (removed_ids, evicted_hashes)
 }
 
@@ -473,7 +478,7 @@ mod tests {
     use crate::state::{AppState, Clip};
 
     fn store(guard: &mut AppState, text: &str, now: i64) -> i64 {
-        let (step, _) = insert_text(
+        let (step, _, _) = insert_text(
             guard,
             text.to_string(),
             now,
@@ -509,7 +514,8 @@ mod tests {
         }
         let removed = {
             let digest = hash(b"newer");
-            let (step, _) = insert_text(&mut guard, "newer".into(), 999, digest, classify("newer"), None);
+            let (step, _, _) =
+                insert_text(&mut guard, "newer".into(), 999, digest, classify("newer"), None);
             step.removed_ids
         };
         assert_eq!(removed, vec![oldest]);
@@ -544,8 +550,9 @@ mod tests {
             store(&mut guard, &format!("item-{index}"), index as i64);
         }
         let digest = hash(b"overflow");
-        let (step, evicted_hashes) =
+        let (step, evicted_hashes, is_dup) =
             insert_text(&mut guard, "overflow".into(), 999, digest, classify("overflow"), None);
+        assert!(!is_dup);
         assert_eq!(step.removed_ids, vec![1]);
         assert_eq!(evicted_hashes, vec!["old-img-hash".to_string()]);
     }

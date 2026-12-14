@@ -8,12 +8,10 @@ use tauri::{AppHandle, Emitter, Manager};
 use windows::core::HSTRING;
 use windows::Globalization::Language;
 use windows::Graphics::Imaging::{
-    BitmapAlphaMode, BitmapDecoder, BitmapInterpolationMode, BitmapPixelFormat, BitmapTransform,
-    ColorManagementMode, ExifOrientationMode,
+    BitmapAlphaMode, BitmapInterpolationMode, BitmapPixelFormat, BitmapTransform,
+    ColorManagementMode, ExifOrientationMode, SoftwareBitmap,
 };
-use windows::Graphics::Imaging::SoftwareBitmap;
 use windows::Media::Ocr::{OcrEngine, OcrResult};
-use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream};
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -107,6 +105,7 @@ fn recognize_clip(app: &AppHandle, id: i64) {
         match &outcome {
             Ok(report) if report.text.trim().is_empty() => {
                 clip.ocr_status = "empty".into();
+                clip.ocr_text = None;
                 clip.ocr_lang = Some(report.language.clone());
             }
             Ok(report) => {
@@ -114,8 +113,16 @@ fn recognize_clip(app: &AppHandle, id: i64) {
                 clip.ocr_text = Some(report.text.clone());
                 clip.ocr_lang = Some(report.language.clone());
             }
-            Err(err) if err.is_empty() => clip.ocr_status = "empty".into(),
-            Err(_) => clip.ocr_status = "failed".into(),
+            Err(err) if err.is_empty() => {
+                clip.ocr_status = "empty".into();
+                clip.ocr_text = None;
+                clip.ocr_lang = None;
+            }
+            Err(_) => {
+                clip.ocr_status = "failed".into();
+                clip.ocr_text = None;
+                clip.ocr_lang = None;
+            }
         }
         OcrUpdate {
             id,
@@ -167,14 +174,12 @@ pub fn recognize_png(path: &Path) -> Result<OcrReport, String> {
     // 同一张放大后的图给两个引擎用，避免英文图被中文引擎认成错字。
     let bitmap = decode_png(&bytes, max_edge)?;
     let (engine, mut language, warning) = pick_engine(&available)?;
-    let (raw_first, first) = recognize_bitmap(&engine, &bitmap)?;
-    let had_spaces = has_cjk_internal_space(&raw_first);
-    let mut text = first.clone();
+    let (raw_first, mut text, had_spaces) = recognize_bitmap(&engine, &bitmap)?;
     let already_latin = language.to_ascii_lowercase().starts_with("en");
-    if !already_latin && prefers_latin(&first) {
+    if !already_latin && prefers_latin(&text) {
         if let Some((english, tag)) = engine_for(&["en-US", "en-GB", "en"]) {
-            if let Ok((_, second)) = recognize_bitmap(&english, &bitmap) {
-                if should_use_latin_result(&first, &second) {
+            if let Ok((_, second, _)) = recognize_bitmap(&english, &bitmap) {
+                if should_use_latin_result(&text, &second) {
                     text = second;
                     language = tag;
                 }
@@ -192,15 +197,15 @@ pub fn recognize_png(path: &Path) -> Result<OcrReport, String> {
     })
 }
 
-fn recognize_bitmap(engine: &OcrEngine, bitmap: &SoftwareBitmap) -> Result<(String, String), String> {
+fn recognize_bitmap(engine: &OcrEngine, bitmap: &SoftwareBitmap) -> Result<(String, String, bool), String> {
     let result = engine
         .RecognizeAsync(bitmap)
         .map_err(|err| format!("RecognizeAsync 失败: {err}"))?
         .get()
         .map_err(|err| format!("识别等待失败: {err}"))?;
     let raw = layout_text(&result)?;
-    let cleaned = strip_cjk_internal_spaces(&raw);
-    Ok((raw, cleaned))
+    let (cleaned, had_spaces) = strip_cjk_internal_spaces(&raw);
+    Ok((raw, cleaned, had_spaces))
 }
 
 fn engine_for(tags: &[&str]) -> Option<(OcrEngine, String)> {
@@ -291,33 +296,42 @@ fn layout_placed_words(mut words: Vec<PlacedWord>) -> String {
             .then(a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal))
     });
 
-    let mut rows: Vec<Vec<PlacedWord>> = Vec::new();
+    struct RowBucket {
+        words: Vec<PlacedWord>,
+        weighted_cy: f32,
+        weight_sum: f32,
+        max_h: f32,
+    }
+    let mut rows: Vec<RowBucket> = Vec::new();
     for word in words {
         let word_cy = word.y + word.h * 0.5;
+        let weight = word.h.max(1.0);
         let same_row = rows.last().is_some_and(|row| {
-            let mut weighted_cy = 0.0f32;
-            let mut weight_sum = 0.0f32;
-            let mut max_h = word.h;
-            for item in row {
-                let w = item.h.max(1.0);
-                weighted_cy += (item.y + item.h * 0.5) * w;
-                weight_sum += w;
-                max_h = max_h.max(item.h);
-            }
-            let anchor = weighted_cy / weight_sum.max(1.0);
-            (word_cy - anchor).abs() <= max_h.max(1.0) * 0.5
+            let anchor = row.weighted_cy / row.weight_sum.max(1.0);
+            let max_h = row.max_h.max(word.h).max(1.0);
+            (word_cy - anchor).abs() <= max_h * 0.5
         });
         if same_row {
-            rows.last_mut().expect("刚确认过这一行存在").push(word);
+            let row = rows.last_mut().expect("刚确认过这一行存在");
+            row.weighted_cy += word_cy * weight;
+            row.weight_sum += weight;
+            row.max_h = row.max_h.max(word.h);
+            row.words.push(word);
         } else {
-            rows.push(vec![word]);
+            rows.push(RowBucket {
+                weighted_cy: word_cy * weight,
+                weight_sum: weight,
+                max_h: word.h,
+                words: vec![word],
+            });
         }
     }
 
     let mut lines_out = Vec::with_capacity(rows.len());
     for mut row in rows {
-        row.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
-        lines_out.push(join_row(&row));
+        row.words
+            .sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
+        lines_out.push(join_row(&row.words));
     }
     lines_out.join("\n")
 }
@@ -412,29 +426,8 @@ fn try_language(tag: &str) -> Option<OcrEngine> {
     OcrEngine::TryCreateFromLanguage(&lang).ok()
 }
 
-fn decode_png(bytes: &[u8], max_edge: u32) -> Result<windows::Graphics::Imaging::SoftwareBitmap, String> {
-    let stream = InMemoryRandomAccessStream::new().map_err(|err| err.to_string())?;
-    let output = stream
-        .GetOutputStreamAt(0)
-        .map_err(|err| err.to_string())?;
-    let writer = DataWriter::CreateDataWriter(&output).map_err(|err| err.to_string())?;
-    writer.WriteBytes(bytes).map_err(|err| err.to_string())?;
-    writer
-        .StoreAsync()
-        .map_err(|err| err.to_string())?
-        .get()
-        .map_err(|err| err.to_string())?;
-    writer
-        .FlushAsync()
-        .map_err(|err| err.to_string())?
-        .get()
-        .map_err(|err| err.to_string())?;
-    stream.Seek(0).map_err(|err| err.to_string())?;
-
-    let decoder = BitmapDecoder::CreateAsync(&stream)
-        .map_err(|err| err.to_string())?
-        .get()
-        .map_err(|err| format!("PNG 解码失败: {err}"))?;
+fn decode_png(bytes: &[u8], max_edge: u32) -> Result<SoftwareBitmap, String> {
+    let decoder = crate::images::open_decoder(bytes)?;
     let width = decoder.PixelWidth().map_err(|err| err.to_string())?;
     let height = decoder.PixelHeight().map_err(|err| err.to_string())?;
     if width == 0 || height == 0 {
@@ -503,32 +496,24 @@ fn is_cjk_letter(ch: char) -> bool {
     )
 }
 
-fn has_cjk_internal_space(text: &str) -> bool {
-    let chars: Vec<char> = text.chars().collect();
-    chars.windows(3).any(|window| {
-        is_cjk(window[0]) && (window[1] == ' ' || window[1] == '\u{3000}') && is_cjk(window[2])
-    })
-}
-
-fn strip_cjk_internal_spaces(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::new();
-    let mut index = 0;
-    while index < chars.len() {
-        let ch = chars[index];
+fn strip_cjk_internal_spaces(text: &str) -> (String, bool) {
+    let mut out = String::with_capacity(text.len());
+    let mut had_spaces = false;
+    let mut prev: Option<char> = None;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
         if (ch == ' ' || ch == '\u{3000}')
-            && index > 0
-            && index + 1 < chars.len()
-            && is_cjk(chars[index - 1])
-            && is_cjk(chars[index + 1])
+            && prev.is_some_and(is_cjk)
+            && chars.peek().copied().is_some_and(is_cjk)
         {
-            index += 1;
+            had_spaces = true;
+            prev = Some(ch);
             continue;
         }
         out.push(ch);
-        index += 1;
+        prev = Some(ch);
     }
-    out
+    (out, had_spaces)
 }
 
 #[cfg(test)]

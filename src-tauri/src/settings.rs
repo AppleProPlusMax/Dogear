@@ -236,6 +236,9 @@ pub fn register_user_shortcuts(app: &AppHandle, settings: &Settings) -> Result<(
 }
 
 pub fn begin_shortcut_capture(app: &AppHandle) -> Result<(), String> {
+    let _guard = SETTINGS_UPDATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let settings = {
         let state = app.state::<std::sync::Mutex<AppState>>();
         let mut guard = state.lock().map_err(|_| "状态锁失败".to_string())?;
@@ -246,6 +249,9 @@ pub fn begin_shortcut_capture(app: &AppHandle) -> Result<(), String> {
 }
 
 pub fn end_shortcut_capture(app: &AppHandle) -> Result<(), String> {
+    let _guard = SETTINGS_UPDATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let settings = {
         let state = app.state::<std::sync::Mutex<AppState>>();
         let mut guard = state.lock().map_err(|_| "状态锁失败".to_string())?;
@@ -257,7 +263,7 @@ pub fn end_shortcut_capture(app: &AppHandle) -> Result<(), String> {
 
 /// 快捷键回调里不能同步注册，否则会卡在主线程上。
 pub fn abort_shortcut_capture(app: &AppHandle) {
-    let settings = {
+    let was_capturing = {
         let Some(state) = app.try_state::<std::sync::Mutex<AppState>>() else {
             return;
         };
@@ -268,14 +274,34 @@ pub fn abort_shortcut_capture(app: &AppHandle) {
             return;
         }
         guard.shortcut_capture = false;
-        guard.settings.clone()
+        true
     };
+    if !was_capturing {
+        return;
+    }
     let app = app.clone();
     thread::spawn(move || {
-        if let Err(err) = register_user_shortcuts(&app, &settings) {
-            eprintln!("恢复快捷键失败: {err}");
+        let _guard = SETTINGS_UPDATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let current = app
+            .try_state::<std::sync::Mutex<AppState>>()
+            .and_then(|state| {
+                state.lock().ok().and_then(|guard| {
+                    if guard.shortcut_capture {
+                        None
+                    } else {
+                        Some(guard.settings.clone())
+                    }
+                })
+            });
+        if let Some(settings) = current {
+            if let Err(err) = register_user_shortcuts(&app, &settings) {
+                eprintln!("恢复快捷键失败: {err}");
+            }
+            drop(_guard);
+            let _ = app.emit("shortcut-capture-cancel", ());
         }
-        let _ = app.emit("shortcut-capture-cancel", ());
     });
 }
 

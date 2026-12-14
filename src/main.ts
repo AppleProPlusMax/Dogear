@@ -2,6 +2,7 @@ import { createPinia } from "pinia";
 import { createApp } from "vue";
 import App from "./App.vue";
 import { useSettingsStore } from "./stores/settings";
+import { isTauri } from "./utils/runtime";
 import "./styles/tokens.css";
 
 // 禁用非输入区域的浏览器默认右键菜单（返回/刷新/另存为/打印），输入框保留剪切/复制/粘贴菜单。
@@ -24,7 +25,11 @@ window.addEventListener("keydown", (event) => {
     event.preventDefault();
     return;
   }
-  if ((event.ctrlKey || event.metaKey) && (key === "p" || key === "s")) {
+  if (event.key === "F3") {
+    event.preventDefault();
+    return;
+  }
+  if ((event.ctrlKey || event.metaKey) && (key === "p" || key === "s" || key === "f" || key === "g")) {
     event.preventDefault();
     return;
   }
@@ -38,6 +43,6 @@ const pinia = createPinia();
 app.use(pinia);
 app.mount("#app");
 
-if ("__TAURI_INTERNALS__" in window) {
+if (isTauri()) {
   void useSettingsStore().load();
 }

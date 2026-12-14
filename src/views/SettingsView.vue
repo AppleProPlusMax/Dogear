@@ -3,8 +3,51 @@ import { computed, onMounted, onUnmounted, ref } from "vue";
 import { getVersion } from "@tauri-apps/api/app";
 import { checkUpdate, clearClips, openReleaseUrl, storageUsage, type UpdateInfo } from "../api";
 import { useSettingsStore, type ShortcutField } from "../stores/settings";
-import { useI18n, type AppLocale } from "../i18n";
+import { useI18n } from "../composables/useI18n";
+import type { AppLocale } from "../i18n";
+import { errorMessage, isTauri } from "../utils/runtime";
 import WindowControls from "../components/WindowControls.vue";
+
+const MODIFIER_CODES = new Set([
+  "ControlLeft",
+  "ControlRight",
+  "AltLeft",
+  "AltRight",
+  "ShiftLeft",
+  "ShiftRight",
+  "MetaLeft",
+  "MetaRight",
+  "OSLeft",
+  "OSRight",
+]);
+
+const NAMED_CODES: Record<string, string> = {
+  Space: "Space",
+  Tab: "Tab",
+  Enter: "Enter",
+  Backspace: "Backspace",
+  Delete: "Delete",
+  Insert: "Insert",
+  Home: "Home",
+  End: "End",
+  PageUp: "PageUp",
+  PageDown: "PageDown",
+  ArrowUp: "Up",
+  ArrowDown: "Down",
+  ArrowLeft: "Left",
+  ArrowRight: "Right",
+  Minus: "Minus",
+  Equal: "Equal",
+  BracketLeft: "BracketLeft",
+  BracketRight: "BracketRight",
+  Backslash: "Backslash",
+  Semicolon: "Semicolon",
+  Quote: "Quote",
+  Comma: "Comma",
+  Period: "Period",
+  Slash: "Slash",
+  Backquote: "Backquote",
+};
 
 const emit = defineEmits<{ back: [] }>();
 const store = useSettingsStore();
@@ -12,13 +55,18 @@ const { t } = useI18n();
 const version = ref("");
 const ignoreDraft = ref("");
 const clearArmed = ref(false);
-const clearNote = ref("");
+const clearing = ref(false);
+const clearDone = ref(false);
+const clearError = ref("");
 const storageTotal = ref<number | null>(null);
 const storageKept = ref<number | null>(null);
 const checkingUpdate = ref(false);
 const updateInfo = ref<UpdateInfo | null>(null);
 const updateError = ref("");
 let clearTimer = 0;
+let unmounted = false;
+
+const clearNote = computed(() => clearError.value || (clearDone.value ? t("clearedKept") : ""));
 
 const storageText = computed(() => {
   if (storageTotal.value === null || storageKept.value === null) return "";
@@ -42,12 +90,14 @@ function formatBytes(bytes: number) {
 }
 
 async function loadStorage() {
-  if (!("__TAURI_INTERNALS__" in window)) return;
+  if (!isTauri()) return;
   try {
     const usage = await storageUsage();
+    if (unmounted) return;
     storageTotal.value = usage.total;
     storageKept.value = usage.kept;
   } catch {
+    if (unmounted) return;
     storageTotal.value = null;
     storageKept.value = null;
   }
@@ -132,7 +182,9 @@ async function setHistoryLimit(limit: 200 | 500 | 1000) {
 }
 
 async function clearKept() {
-  clearNote.value = "";
+  if (clearing.value) return;
+  clearDone.value = false;
+  clearError.value = "";
   if (!clearArmed.value) {
     clearArmed.value = true;
     window.clearTimeout(clearTimer);
@@ -143,13 +195,25 @@ async function clearKept() {
   }
   window.clearTimeout(clearTimer);
   clearArmed.value = false;
+  clearing.value = true;
   try {
     await clearClips();
-    clearNote.value = t("clearedKept");
+    if (unmounted) return;
+    clearDone.value = true;
     await loadStorage();
   } catch (err) {
-    clearNote.value = err instanceof Error ? err.message : String(err);
+    if (!unmounted) clearError.value = errorMessage(err);
+  } finally {
+    clearing.value = false;
   }
+}
+
+function toggleCapture(field: ShortcutField) {
+  if (store.capturing === field) {
+    void store.cancelCapture();
+    return;
+  }
+  void store.startCapture(field);
 }
 
 function parts(field: ShortcutField) {
@@ -161,34 +225,7 @@ function tokenFromCode(code: string) {
   if (/^Digit[0-9]$/.test(code)) return code.slice(5);
   if (/^F\d{1,2}$/.test(code)) return code;
   if (code.startsWith("Numpad")) return code;
-  const named: Record<string, string> = {
-    Space: "Space",
-    Tab: "Tab",
-    Enter: "Enter",
-    Backspace: "Backspace",
-    Delete: "Delete",
-    Insert: "Insert",
-    Home: "Home",
-    End: "End",
-    PageUp: "PageUp",
-    PageDown: "PageDown",
-    ArrowUp: "Up",
-    ArrowDown: "Down",
-    ArrowLeft: "Left",
-    ArrowRight: "Right",
-    Minus: "Minus",
-    Equal: "Equal",
-    BracketLeft: "BracketLeft",
-    BracketRight: "BracketRight",
-    Backslash: "Backslash",
-    Semicolon: "Semicolon",
-    Quote: "Quote",
-    Comma: "Comma",
-    Period: "Period",
-    Slash: "Slash",
-    Backquote: "Backquote",
-  };
-  return named[code] ?? null;
+  return NAMED_CODES[code] ?? null;
 }
 
 async function onCaptureKey(event: KeyboardEvent) {
@@ -201,6 +238,7 @@ async function onCaptureKey(event: KeyboardEvent) {
     return;
   }
   if (
+    MODIFIER_CODES.has(event.code) ||
     event.key === "Control" ||
     event.key === "Alt" ||
     event.key === "AltGraph" ||
@@ -231,24 +269,27 @@ async function onCaptureKey(event: KeyboardEvent) {
 }
 
 async function runCheckUpdate() {
-  if (checkingUpdate.value || !("__TAURI_INTERNALS__" in window)) return;
+  if (checkingUpdate.value || !isTauri()) return;
   checkingUpdate.value = true;
   updateError.value = "";
   try {
-    updateInfo.value = await checkUpdate();
+    const info = await checkUpdate();
+    if (!unmounted) updateInfo.value = info;
   } catch (err) {
-    updateInfo.value = null;
-    updateError.value = err instanceof Error ? err.message : String(err);
+    if (!unmounted) {
+      updateInfo.value = null;
+      updateError.value = errorMessage(err);
+    }
   } finally {
-    checkingUpdate.value = false;
+    if (!unmounted) checkingUpdate.value = false;
   }
 }
 
 function openUpdateLink(url: string) {
-  if (!("__TAURI_INTERNALS__" in window)) return;
+  if (!isTauri()) return;
   updateError.value = "";
   void openReleaseUrl(url).catch((err) => {
-    updateError.value = err instanceof Error ? err.message : String(err);
+    if (!unmounted) updateError.value = errorMessage(err);
   });
 }
 
@@ -266,13 +307,14 @@ function toggle(field: "launchAtLogin" | "pauseRecording" | "reduceTransparency"
 }
 
 onMounted(() => {
+  unmounted = false;
   store.error = "";
   window.addEventListener("keydown", onCaptureKey, true);
   window.addEventListener("blur", onWindowBlur);
-  if ("__TAURI_INTERNALS__" in window) {
+  if (isTauri()) {
     void getVersion()
       .then((value) => {
-        version.value = value;
+        if (!unmounted) version.value = value;
       })
       .catch(() => {});
     void loadStorage();
@@ -280,6 +322,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  unmounted = true;
   store.error = "";
   window.removeEventListener("keydown", onCaptureKey, true);
   window.removeEventListener("blur", onWindowBlur);
@@ -396,7 +439,7 @@ onUnmounted(() => {
             <span class="keys">
               <kbd v-for="part in parts('summon')" :key="part">{{ part }}</kbd>
             </span>
-            <button type="button" class="text" @click="store.startCapture('summon')">
+            <button type="button" class="text" @click="toggleCapture('summon')">
               {{ store.capturing === "summon" ? t("pressKeys") : t("change") }}
             </button>
           </div>
@@ -412,7 +455,7 @@ onUnmounted(() => {
             <span class="keys">
               <kbd v-for="part in parts('capture')" :key="part">{{ part }}</kbd>
             </span>
-            <button type="button" class="text" @click="store.startCapture('capture')">
+            <button type="button" class="text" @click="toggleCapture('capture')">
               {{ store.capturing === "capture" ? t("pressKeys") : t("change") }}
             </button>
           </div>
@@ -497,7 +540,7 @@ onUnmounted(() => {
             <p v-if="storageText">{{ storageText }}</p>
             <p>{{ clearNote || t("clearKeptHint") }}</p>
           </div>
-          <button type="button" class="text danger" @click="clearKept()">
+          <button type="button" class="text danger" :disabled="clearing" @click="clearKept()">
             {{ clearArmed ? t("confirmClear") : t("clearAll") }}
           </button>
         </div>
@@ -622,6 +665,7 @@ onUnmounted(() => {
   border: 1px solid var(--panel-border);
   border-radius: var(--r-panel);
   overflow: hidden;
+  box-shadow: inset 0 1px 0 var(--panel-highlight);
 }
 .top {
   display: flex;
@@ -664,7 +708,7 @@ onUnmounted(() => {
   color: var(--text-2);
 }
 .back:hover,
-.text:hover {
+.text:not(:disabled):hover {
   background: var(--fill);
   color: var(--text);
 }
@@ -718,6 +762,11 @@ h2 {
   padding: 10px 0 12px;
   border-top: 1px solid var(--sep);
 }
+.ignore p {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 12px;
+}
 .chips {
   display: flex;
   flex-wrap: wrap;
@@ -735,13 +784,21 @@ h2 {
   font-size: 12px;
 }
 .chip button {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
   width: 18px;
   height: 18px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   border: 0;
   border-radius: 5px;
   background: transparent;
   color: var(--text-2);
-  line-height: 18px;
+  font: inherit;
+  line-height: 1;
+  cursor: pointer;
 }
 .chip button:hover {
   background: var(--fill-2);
@@ -752,6 +809,8 @@ h2 {
   gap: 8px;
 }
 .add input {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
   flex: 1;
   min-width: 0;
   height: 28px;
@@ -762,6 +821,14 @@ h2 {
   color: var(--text);
   font: inherit;
   font-size: 13px;
+  outline: none;
+}
+.add input::placeholder {
+  color: var(--text-3);
+}
+.add input:focus-visible {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-ring);
 }
 .label {
   font-size: 14px;
@@ -815,11 +882,11 @@ kbd {
   opacity: 0.6;
   cursor: default;
 }
-.update-error {
-  color: var(--danger) !important;
+.row p.update-error {
+  color: var(--danger);
 }
-.update-ready {
-  color: var(--accent) !important;
+.row p.update-ready {
+  color: var(--accent);
   font-weight: 500;
 }
 .release-notes {
@@ -833,7 +900,7 @@ kbd {
   font-size: 12px;
   line-height: 1.55;
   white-space: pre-wrap;
-  word-break: break-word;
+  overflow-wrap: break-word;
   max-height: 160px;
   overflow-y: auto;
 }

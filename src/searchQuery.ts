@@ -52,12 +52,15 @@ export function parseSearch(raw: string): ParsedSearch {
 }
 
 function parseType(rest: string): ParsedSearch {
-  const parts = rest.trim().split(/\s+/).filter(Boolean);
+  const match = /^\s*(\S+)(?:\s+([\s\S]*))?$/.exec(rest);
+  if (!match) {
+    return { language: "", ocrOnly: false, pinnedOnly: false, text: "" };
+  }
   return {
-    language: normalizeType(parts[0] ?? ""),
+    language: normalizeType(match[1]),
     ocrOnly: false,
     pinnedOnly: false,
-    text: parts.slice(1).join(" ").toLowerCase(),
+    text: (match[2] ?? "").trim().toLowerCase(),
   };
 }
 

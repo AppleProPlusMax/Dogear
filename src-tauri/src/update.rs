@@ -230,6 +230,7 @@ fn fetch_latest_release(lang: &str) -> Result<Vec<u8>, String> {
         }
 
         let mut body = Vec::new();
+        let mut chunk = [0u8; 16 * 1024];
         loop {
             let mut available = 0u32;
             WinHttpQueryDataAvailable(request.0, &mut available)
@@ -241,8 +242,7 @@ fn fetch_latest_release(lang: &str) -> Result<Vec<u8>, String> {
             if remaining == 0 {
                 break;
             }
-            let to_read = (available as usize).min(remaining).min(16 * 1024);
-            let mut chunk = vec![0u8; to_read];
+            let to_read = (available as usize).min(remaining).min(chunk.len());
             let mut read = 0u32;
             WinHttpReadData(
                 request.0,

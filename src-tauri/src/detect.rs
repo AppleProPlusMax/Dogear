@@ -45,11 +45,11 @@ pub fn classify(content: &str) -> Detection {
 }
 
 fn is_url(text: &str) -> bool {
-    if text.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+    let bytes = text.as_bytes();
+    if !(starts_ci(bytes, b"https://") || starts_ci(bytes, b"http://") || starts_ci(bytes, b"www.")) {
         return false;
     }
-    let lower = text.to_ascii_lowercase();
-    lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("www.")
+    !text.chars().any(|ch| ch.is_whitespace() || ch.is_control())
 }
 
 /// 能交给系统默认浏览器的地址。`www.` 补上 `https://`，其余保持原文。
@@ -58,7 +58,7 @@ pub fn browser_url(text: &str) -> Option<String> {
     if !is_url(text) {
         return None;
     }
-    if text.to_ascii_lowercase().starts_with("www.") {
+    if starts_ci(text.as_bytes(), b"www.") {
         return Some(format!("https://{text}"));
     }
     Some(text.to_string())
@@ -110,6 +110,41 @@ fn compact_code(content: &str, language: Option<&str>) -> String {
     }
 }
 
+/// 识别 Rust 字符字面量（如 `'"'`、`'\''`、`'\u{7FFF}'`），区分生命周期 `'a` / `'static`。
+fn rust_char_literal_len(rest: &str) -> Option<usize> {
+    let mut iter = rest.char_indices();
+    let (_, first) = iter.next()?;
+    if first != '\'' {
+        return None;
+    }
+    let (_, ch) = iter.next()?;
+    if ch == '\'' || ch == '\n' || ch == '\r' {
+        return None;
+    }
+    if ch == '\\' {
+        let (_, esc) = iter.next()?;
+        if esc == '\n' || esc == '\r' {
+            return None;
+        }
+        for (idx, c) in iter.take(12) {
+            if c == '\'' {
+                return Some(idx + 1);
+            }
+            if c == '\n' || c == '\r' {
+                return None;
+            }
+        }
+        None
+    } else {
+        let (idx, close) = iter.next()?;
+        if close == '\'' {
+            Some(idx + 1)
+        } else {
+            None
+        }
+    }
+}
+
 fn has_line_comment(
     text: &str,
     marker: &str,
@@ -121,8 +156,18 @@ fn has_line_comment(
     let mut i = 0usize;
     let mut quote: Option<u8> = None;
     let mut escaped = false;
+    let mut in_block_comment = false;
     while i < bytes.len() {
         let b = bytes[i];
+        if in_block_comment {
+            if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                in_block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
         if let Some(mark) = quote {
             if escaped {
                 escaped = false;
@@ -142,6 +187,17 @@ fn has_line_comment(
             i += 1;
             continue;
         }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        if !single_quote_strings && b == b'\'' {
+            if let Some(len) = rust_char_literal_len(&text[i..]) {
+                i += len;
+                continue;
+            }
+        }
         if b == b'"' || b == b'`' || (single_quote_strings && b == b'\'') {
             quote = Some(b);
             i += 1;
@@ -155,7 +211,7 @@ fn has_line_comment(
     false
 }
 
-/// 保留换行的单遍压缩：跨行字符串/模板字面量与单行注释原样保留，行外折叠连续水平空白。
+/// 保留换行的单遍压缩：跨行字符串/模板字面量、块注释与单行注释原样保留，行外折叠连续水平空白。
 fn collapse_ws_preserving_lines(
     text: &str,
     comment_marker: &str,
@@ -168,10 +224,16 @@ fn collapse_ws_preserving_lines(
     let mut quote: Option<char> = None;
     let mut escaped = false;
     let mut in_line_comment = false;
-    let marker_chars: Vec<char> = comment_marker.chars().collect();
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
+    let mut in_block_comment = false;
+    let mut i = 0usize;
+    while i < text.len() {
+        let rest = &text[i..];
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        let step = ch.len_utf8();
         if in_line_comment {
+            i += step;
             if ch == '\r' {
                 continue;
             }
@@ -185,17 +247,33 @@ fn collapse_ws_preserving_lines(
             out.push(ch);
             continue;
         }
+        if in_block_comment {
+            if rest.starts_with("*/") {
+                out.push_str("*/");
+                in_block_comment = false;
+                at_line_start = false;
+                i += 2;
+                continue;
+            }
+            i += step;
+            if ch == '\r' {
+                continue;
+            }
+            out.push(ch);
+            at_line_start = ch == '\n';
+            continue;
+        }
         if let Some(mark) = quote {
             out.push(ch);
+            i += step;
             if escaped {
                 escaped = false;
             } else if backslash_escape && ch == '\\' {
                 escaped = true;
             } else if ch == mark {
-                if !backslash_escape && mark == '\'' && chars.peek() == Some(&'\'') {
-                    if let Some(next) = chars.next() {
-                        out.push(next);
-                    }
+                if !backslash_escape && mark == '\'' && text[i..].starts_with('\'') {
+                    out.push('\'');
+                    i += 1;
                 } else {
                     quote = None;
                 }
@@ -204,6 +282,7 @@ fn collapse_ws_preserving_lines(
             continue;
         }
         if ch == '\r' {
+            i += step;
             continue;
         }
         if ch == '\n' {
@@ -212,20 +291,42 @@ fn collapse_ws_preserving_lines(
                 out.push('\n');
                 at_line_start = true;
             }
+            i += step;
             continue;
         }
-        if marker_chars.len() == 2 && ch == marker_chars[0] && chars.peek() == Some(&marker_chars[1]) {
+        if rest.starts_with("/*") {
+            if spaced && !at_line_start {
+                out.push(' ');
+            }
+            spaced = false;
+            at_line_start = false;
+            in_block_comment = true;
+            out.push_str("/*");
+            i += 2;
+            continue;
+        }
+        if !comment_marker.is_empty() && rest.starts_with(comment_marker) {
             if spaced && !at_line_start {
                 out.push(' ');
             }
             spaced = false;
             at_line_start = false;
             in_line_comment = true;
-            out.push(ch);
-            if let Some(next) = chars.next() {
-                out.push(next);
-            }
+            out.push_str(comment_marker);
+            i += comment_marker.len();
             continue;
+        }
+        if !single_quote_strings && ch == '\'' {
+            if let Some(len) = rust_char_literal_len(rest) {
+                if spaced && !at_line_start {
+                    out.push(' ');
+                }
+                spaced = false;
+                at_line_start = false;
+                out.push_str(&rest[..len]);
+                i += len;
+                continue;
+            }
         }
         if ch == '"' || ch == '`' || (single_quote_strings && ch == '\'') {
             if spaced && !at_line_start {
@@ -235,10 +336,12 @@ fn collapse_ws_preserving_lines(
             at_line_start = false;
             quote = Some(ch);
             out.push(ch);
+            i += step;
             continue;
         }
         if ch.is_whitespace() {
             spaced = !at_line_start;
+            i += step;
             continue;
         }
         if spaced && !at_line_start {
@@ -247,6 +350,7 @@ fn collapse_ws_preserving_lines(
         spaced = false;
         at_line_start = false;
         out.push(ch);
+        i += step;
     }
     while out.ends_with('\n') {
         out.pop();
@@ -278,28 +382,69 @@ fn tidy_lines(text: &str) -> String {
 }
 
 fn collapse_ws(text: &str, single_quote_strings: bool, backslash_escape: bool) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(text.len());
     let mut spaced = false;
     let mut quote: Option<char> = None;
     let mut escaped = false;
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
+    let mut in_block_comment = false;
+    let mut i = 0usize;
+    while i < text.len() {
+        let rest = &text[i..];
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        let step = ch.len_utf8();
+        if in_block_comment {
+            if rest.starts_with("*/") {
+                out.push_str("*/");
+                in_block_comment = false;
+                i += 2;
+                continue;
+            }
+            i += step;
+            if ch == '\r' {
+                continue;
+            }
+            out.push(ch);
+            continue;
+        }
         if let Some(mark) = quote {
             out.push(ch);
+            i += step;
             if escaped {
                 escaped = false;
             } else if backslash_escape && ch == '\\' {
                 escaped = true;
             } else if ch == mark {
-                if !backslash_escape && mark == '\'' && chars.peek() == Some(&'\'') {
-                    if let Some(next) = chars.next() {
-                        out.push(next);
-                    }
+                if !backslash_escape && mark == '\'' && text[i..].starts_with('\'') {
+                    out.push('\'');
+                    i += 1;
                 } else {
                     quote = None;
                 }
             }
             continue;
+        }
+        if rest.starts_with("/*") {
+            if spaced && !out.is_empty() {
+                out.push(' ');
+            }
+            spaced = false;
+            in_block_comment = true;
+            out.push_str("/*");
+            i += 2;
+            continue;
+        }
+        if !single_quote_strings && ch == '\'' {
+            if let Some(len) = rust_char_literal_len(rest) {
+                if spaced && !out.is_empty() {
+                    out.push(' ');
+                }
+                spaced = false;
+                out.push_str(&rest[..len]);
+                i += len;
+                continue;
+            }
         }
         if ch == '"' || ch == '`' || (single_quote_strings && ch == '\'') {
             if spaced && !out.is_empty() {
@@ -308,10 +453,12 @@ fn collapse_ws(text: &str, single_quote_strings: bool, backslash_escape: bool) -
             spaced = false;
             quote = Some(ch);
             out.push(ch);
+            i += step;
             continue;
         }
         if ch.is_whitespace() {
             spaced = !out.is_empty();
+            i += step;
             continue;
         }
         if spaced {
@@ -319,6 +466,7 @@ fn collapse_ws(text: &str, single_quote_strings: bool, backslash_escape: bool) -
             spaced = false;
         }
         out.push(ch);
+        i += step;
     }
     out
 }
@@ -497,7 +645,7 @@ fn format_sql(text: &str) -> String {
             if !out.is_empty() && !out.ends_with('\n') {
                 out.push('\n');
             }
-            let width = keyword.chars().count();
+            let width = keyword.len();
             for offset in 0..width {
                 out.push(chars[index + offset]);
             }
@@ -551,22 +699,22 @@ fn is_sql(text: &str) -> bool {
         }
         break;
     }
-    let first = rest
-        .split(|ch: char| !ch.is_ascii_alphanumeric())
-        .find(|word| !word.is_empty())
-        .unwrap_or("");
-    let first = first.to_ascii_uppercase();
-    let starts = matches!(
-        first.as_str(),
-        "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "WITH" | "CREATE" | "ALTER" | "DROP"
-    );
+    let head = rest.trim_start_matches(|ch: char| ch == '(' || ch.is_ascii_whitespace());
+    let first_end = head
+        .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+        .unwrap_or(head.len());
+    let first = &head[..first_end];
+    let starts = [
+        "SELECT", "INSERT", "UPDATE", "DELETE", "WITH", "CREATE", "ALTER", "DROP",
+    ]
+    .iter()
+    .any(|kw| first.eq_ignore_ascii_case(kw));
     if !starts {
         return false;
     }
-    let upper = rest.to_ascii_uppercase();
     ["FROM", "INTO", "SET", "TABLE", "VALUES"]
         .iter()
-        .any(|word| contains_word(&upper, word))
+        .any(|word| contains_word_ci(rest, word))
 }
 
 fn is_json(text: &str) -> bool {
@@ -642,9 +790,15 @@ fn code_language(text: &str) -> Option<&'static str> {
         score += 3;
     }
 
-    let cjk = text.chars().filter(|ch| ('\u{4E00}'..='\u{9FFF}').contains(ch)).count();
-    let total = text.chars().count().max(1);
-    if cjk * 2 > total {
+    let mut cjk = 0usize;
+    let mut total = 0usize;
+    for ch in text.chars() {
+        total += 1;
+        if ('\u{4E00}'..='\u{9FFF}').contains(&ch) {
+            cjk += 1;
+        }
+    }
+    if cjk * 2 > total.max(1) {
         score -= 3;
     }
 
@@ -801,6 +955,9 @@ fn color_at(bytes: &[u8], index: usize) -> Option<(FoundColor, usize)> {
 }
 
 fn hex_at(bytes: &[u8], index: usize) -> Option<(FoundColor, usize)> {
+    if index > 0 && is_ident_byte(bytes[index - 1]) {
+        return None;
+    }
     let mut end = index + 1;
     while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
         end += 1;
@@ -1095,17 +1252,31 @@ fn hex_val(digit: u8) -> u8 {
 }
 
 fn contains_word(text: &str, word: &str) -> bool {
+    let bytes = text.as_bytes();
     text.match_indices(word).any(|(index, _)| {
-        let bytes = text.as_bytes();
-        let before = index == 0 || !is_ident(bytes[index - 1]);
+        let before = index == 0 || !is_ident_byte(bytes[index - 1]);
         let after_at = index + word.len();
-        let after = after_at >= bytes.len() || !is_ident(bytes[after_at]);
+        let after = after_at >= bytes.len() || !is_ident_byte(bytes[after_at]);
         before && after
     })
 }
 
-fn is_ident(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
+fn contains_word_ci(text: &str, word: &str) -> bool {
+    let bytes = text.as_bytes();
+    let needle = word.as_bytes();
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return false;
+    }
+    let last = bytes.len() - needle.len();
+    for i in 0..=last {
+        if (i == 0 || !is_ident_byte(bytes[i - 1]))
+            && (i + needle.len() >= bytes.len() || !is_ident_byte(bytes[i + needle.len()]))
+            && bytes[i..i + needle.len()].eq_ignore_ascii_case(needle)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1328,5 +1499,40 @@ mod tests {
         let sql_block = "SELECT /* FROM WHERE */ id FROM users";
         let pretty_block = present_code(sql_block, Some("sql"), "pretty");
         assert!(pretty_block.contains("/* FROM WHERE */"));
+    }
+
+    #[test]
+    fn sql_detection_rejects_prose_and_identifier_prefixes() {
+        assert_eq!(classify("# Update from yesterday").kind, "text");
+        assert_eq!(classify("// Delete from cache").kind, "text");
+        assert_eq!(classify("你好 select from").kind, "text");
+        assert_eq!(classify("update_user set = 1").kind, "text");
+        let valid = classify("/* lead */ (SELECT id FROM users)");
+        assert_eq!(valid.kind, "code");
+        assert_eq!(valid.language, Some("sql"));
+    }
+
+    #[test]
+    fn compact_code_skips_block_comments_and_rust_char_literals() {
+        let sql = "/* don't */\n-- header\nSELECT id FROM users";
+        let compact_sql = present_code(sql, Some("sql"), "compact");
+        assert!(compact_sql.contains("-- header\nSELECT id FROM users"));
+
+        let rust_quote = "let q = '\"';\n// note\nlet x = 1;";
+        let compact_q = present_code(rust_quote, Some("rust"), "compact");
+        assert!(compact_q.contains("// note\nlet x = 1;"));
+
+        let rust_escaped = "let e = '\\'';\n// keep\nlet y = 2;";
+        let compact_e = present_code(rust_escaped, Some("rust"), "compact");
+        assert!(compact_e.contains("// keep\nlet y = 2;"));
+    }
+
+    #[test]
+    fn hex_color_rejects_css_id_selector_but_keeps_cjk_prefix() {
+        assert!(find_colors("div#abcdef").is_empty());
+        assert!(find_colors("page#112233").is_empty());
+        let cjk = find_colors("颜色#112233");
+        assert_eq!(cjk.len(), 1);
+        assert_eq!(cjk[0].hex, "#112233");
     }
 }

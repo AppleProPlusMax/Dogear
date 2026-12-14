@@ -10,6 +10,14 @@ export type Piece = {
 
 export type PaintMode = "plain" | "json" | "sql" | "js" | "ts" | "java" | "python" | "html" | "css" | "c" | "cpp";
 
+export const MAX_HIGHLIGHT_MATCHES = 256;
+
+const PAINT_MODES = new Set<string>(["json", "sql", "js", "ts", "java", "python", "html", "css", "c", "cpp"]);
+
+export function toPaintMode(language: string | null): PaintMode {
+  return language && PAINT_MODES.has(language) ? (language as PaintMode) : "plain";
+}
+
 const SQL_WORDS = new Set([
   "select",
   "insert",
@@ -99,8 +107,14 @@ function findMatches(head: string, queryLower: string): [number, number][] {
     while (from <= lowered.length - queryLower.length) {
       const at = lowered.indexOf(queryLower, from);
       if (at < 0) break;
-      ranges.push([at, at + queryLower.length]);
-      from = at + queryLower.length;
+      const end = at + queryLower.length;
+      if (ranges.length > 0 && at <= ranges[ranges.length - 1][1]) {
+        ranges[ranges.length - 1][1] = Math.max(ranges[ranges.length - 1][1], end);
+      } else {
+        if (ranges.length >= MAX_HIGHLIGHT_MATCHES) break;
+        ranges.push([at, end]);
+      }
+      from = end;
     }
     return ranges;
   }
@@ -125,9 +139,10 @@ function findMatches(head: string, queryLower: string): [number, number][] {
     if (at < 0) break;
     const origStart = lowerStartToOrig[at];
     const origEnd = lowerEndToOrig[at + queryLower.length - 1];
-    if (ranges.length > 0 && origStart < ranges[ranges.length - 1][1]) {
+    if (ranges.length > 0 && origStart <= ranges[ranges.length - 1][1]) {
       ranges[ranges.length - 1][1] = Math.max(ranges[ranges.length - 1][1], origEnd);
     } else {
+      if (ranges.length >= MAX_HIGHLIGHT_MATCHES) break;
       ranges.push([origStart, origEnd]);
     }
     from = at + queryLower.length;
@@ -150,7 +165,7 @@ export function colorizeJson(text: string): Piece[] {
       index += 1;
       while (index < text.length) {
         if (text[index] === "\\") {
-          index += 2;
+          index = Math.min(text.length, index + 2);
           continue;
         }
         if (text[index] === '"') {
@@ -212,8 +227,21 @@ export function colorizeSql(text: string): Piece[] {
     if (ch === "'" || ch === '"' || ch === "`") {
       const quote = ch;
       index += 1;
-      while (index < text.length && text[index] !== quote) index += 1;
-      if (index < text.length) index += 1;
+      while (index < text.length) {
+        if (quote !== "`" && text[index] === "\\" && index + 1 < text.length) {
+          index += 2;
+          continue;
+        }
+        if (text[index] === quote) {
+          index += 1;
+          if (text[index] === quote) {
+            index += 1;
+            continue;
+          }
+          break;
+        }
+        index += 1;
+      }
       continue;
     }
     if (ch === "-" && text[index + 1] === "-") {
@@ -352,15 +380,13 @@ function colorizeFamily(
     const prefix = options.hash === "comment" ? quotePrefix(text, index) : 0;
     const quoteAt = index + prefix;
     const quote = text[quoteAt];
-    if (prefix > 0 || quote === "'" || quote === '"') {
-      if (quote === "'" || quote === '"') {
-        const start = index;
-        index = consumeQuoted(text, quoteAt, quote);
-        flush(start);
-        out.push({ text: text.slice(start, index), hit: false, tone: "str" });
-        plainAt = index;
-        continue;
-      }
+    if (quote === "'" || quote === '"') {
+      const start = index;
+      index = consumeQuoted(text, quoteAt, quote);
+      flush(start);
+      out.push({ text: text.slice(start, index), hit: false, tone: "str" });
+      plainAt = index;
+      continue;
     }
     if (options.template && ch === "`") {
       const start = index;
@@ -412,7 +438,7 @@ function consumeQuoted(text: string, index: number, quote: string): number {
   let cursor = index + closer.length;
   while (cursor < text.length) {
     if (text[cursor] === "\\") {
-      cursor += 2;
+      cursor = Math.min(text.length, cursor + 2);
       continue;
     }
     if (text.startsWith(closer, cursor)) return cursor + closer.length;

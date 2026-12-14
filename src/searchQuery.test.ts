@@ -61,3 +61,18 @@ test("type aliases do not leak Object.prototype properties", () => {
   assert.equal(parseSearch("type:__proto__").language, "__proto__");
   assert.equal(parseSearch("type:toString").language, "tostring");
 });
+
+test("type prefix preserves internal whitespace in the query body", () => {
+  assert.deepEqual(parseSearch("type:json a  b"), {
+    language: "json",
+    ocrOnly: false,
+    pinnedOnly: false,
+    text: "a  b",
+  });
+  assert.deepEqual(parseSearch("type:"), {
+    language: "",
+    ocrOnly: false,
+    pinnedOnly: false,
+    text: "",
+  });
+});

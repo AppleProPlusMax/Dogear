@@ -1,6 +1,3 @@
-import { computed } from "vue";
-import { useSettingsStore } from "./stores/settings";
-
 export type AppLocale = "zh-CN" | "en";
 
 const zh = {
@@ -306,19 +303,9 @@ export function applyLocale(language: string) {
 }
 
 export function translate(locale: AppLocale, key: MessageKey, vars?: Record<string, string | number>) {
-  let text: string = catalogs[locale][key];
+  const text: string = catalogs[locale][key];
   if (!vars) return text;
-  for (const [name, value] of Object.entries(vars)) {
-    text = text.split(`{${name}}`).join(String(value));
-  }
-  return text;
-}
-
-export function useI18n() {
-  const store = useSettingsStore();
-  const locale = computed(() => normalizeLocale(store.settings.language));
-  function t(key: MessageKey, vars?: Record<string, string | number>) {
-    return translate(locale.value, key, vars);
-  }
-  return { t, locale };
+  return text.replace(/\{(\w+)\}/g, (match, name: string) =>
+    Object.prototype.hasOwnProperty.call(vars, name) ? String(vars[name]) : match,
+  );
 }

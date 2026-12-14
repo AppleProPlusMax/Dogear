@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 
@@ -17,6 +18,8 @@ static OPEN: OnceLock<MenuItem<Wry>> = OnceLock::new();
 static CAPTURE: OnceLock<MenuItem<Wry>> = OnceLock::new();
 static SETTINGS_ITEM: OnceLock<MenuItem<Wry>> = OnceLock::new();
 static QUIT: OnceLock<MenuItem<Wry>> = OnceLock::new();
+static PAUSE_WANTED: AtomicBool = AtomicBool::new(false);
+static PAUSE_SYNCING: AtomicBool = AtomicBool::new(false);
 
 pub fn install(app: &AppHandle) -> tauri::Result<()> {
     let (paused, language) = app
@@ -128,16 +131,33 @@ fn toggle_pause(app: &AppHandle) {
         return;
     };
     let checked = item.is_checked().unwrap_or(false);
+    PAUSE_WANTED.store(checked, Ordering::SeqCst);
+    if PAUSE_SYNCING.swap(true, Ordering::SeqCst) {
+        return;
+    }
     let app = app.clone();
-    thread::spawn(move || {
+    thread::spawn(move || loop {
+        let target = PAUSE_WANTED.load(Ordering::SeqCst);
         let patch = SettingsPatch {
-            pause_recording: Some(checked),
+            pause_recording: Some(target),
             ..SettingsPatch::default()
         };
         if let Err(err) = settings::update(&app, patch) {
             eprintln!("暂停记录失败: {err}");
-            if let Some(item) = PAUSE.get() {
-                let _ = item.set_checked(!checked);
+            let actual = app
+                .try_state::<Mutex<AppState>>()
+                .and_then(|state| state.lock().ok().map(|guard| guard.settings.pause_recording))
+                .unwrap_or(!target);
+            set_paused(actual);
+            PAUSE_SYNCING.store(false, Ordering::SeqCst);
+            break;
+        }
+        if PAUSE_WANTED.load(Ordering::SeqCst) == target {
+            PAUSE_SYNCING.store(false, Ordering::SeqCst);
+            if PAUSE_WANTED.load(Ordering::SeqCst) == target
+                || PAUSE_SYNCING.swap(true, Ordering::SeqCst)
+            {
+                break;
             }
         }
     });

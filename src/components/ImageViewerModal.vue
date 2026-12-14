@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from "vue";
+import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 
 const props = defineProps<{
   open: boolean;
@@ -23,6 +23,7 @@ const viewScaleMin = 0.25;
 const viewScaleMax = 8;
 let viewDrag: { id: number; x: number; y: number; originX: number; originY: number; moved: boolean } | null = null;
 let ignoreViewerClick = false;
+let ignoreClickTimer = 0;
 
 const viewerTransform = computed(() => ({
   transform: `translate(${viewX.value}px, ${viewY.value}px) scale(${viewScale.value})`,
@@ -34,6 +35,8 @@ function resetViewer() {
   viewY.value = 0;
   viewDrag = null;
   ignoreViewerClick = false;
+  window.clearTimeout(ignoreClickTimer);
+  ignoreClickTimer = 0;
 }
 
 function clampOffset(x: number, y: number, scale: number) {
@@ -89,7 +92,11 @@ function onViewerPointerDown(event: PointerEvent) {
   if (event.button !== 0) return;
   const target = event.currentTarget;
   if (!(target instanceof HTMLElement)) return;
-  target.setPointerCapture(event.pointerId);
+  try {
+    target.setPointerCapture(event.pointerId);
+  } catch {
+    // 非活动指针（如合成事件）可能拒绝 capture，继续用常规拖拽状态即可。
+  }
   viewDrag = {
     id: event.pointerId,
     x: event.clientX,
@@ -117,10 +124,17 @@ function onViewerPointerUp(event: PointerEvent) {
   viewDrag = null;
   if (!moved) return;
   ignoreViewerClick = true;
-  window.setTimeout(() => {
+  window.clearTimeout(ignoreClickTimer);
+  ignoreClickTimer = window.setTimeout(() => {
+    ignoreClickTimer = 0;
     ignoreViewerClick = false;
   }, 0);
 }
+
+onUnmounted(() => {
+  window.clearTimeout(ignoreClickTimer);
+  ignoreClickTimer = 0;
+});
 </script>
 
 <template>
@@ -208,7 +222,7 @@ function onViewerPointerUp(event: PointerEvent) {
   cursor: pointer;
 }
 .viewer-x:hover {
-  background: var(--fill);
+  background: color-mix(in srgb, var(--panel-solid) 86%, var(--text));
 }
 .viewer-x svg {
   width: 16px;
